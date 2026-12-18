@@ -1,0 +1,6 @@
+{
+  "name": "ArenaPress",
+  "description": "Central de notícias em tempo real sobre lançamentos de jogos e campeonatos de esports de todas as modalidades com notificações push personalizadas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
