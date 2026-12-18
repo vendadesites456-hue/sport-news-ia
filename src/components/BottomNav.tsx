@@ -23,7 +23,7 @@ export function BottomNav({ activeTab, onSelectTab, language }: BottomNavProps) 
 
   return (
     <nav
-      aria-label="Menu inferior"
+      aria-label={t.bottomNavAria}
       className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-neutral-200 dark:border-neutral-800 bg-white/95 dark:bg-[#11161E]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
     >
       <div className="grid grid-cols-6 items-center h-14">

@@ -5,6 +5,7 @@ import {
   type NotificationTriggerKind,
   type PushAlertLog,
   type PushPreferences,
+  type SupportedLanguage,
 } from '../shared/types.ts';
 
 const PREFS_STORAGE_KEY = 'sportsnewsia_push_prefs_v2';
@@ -14,13 +15,18 @@ const SEEN_ALERT_IDS_KEY = 'sportsnewsia_seen_alert_ids_v2';
 export function loadPushPreferences(): PushPreferences {
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_PUSH_PREFERENCES;
+    let granted = false;
+    try {
+      granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    } catch {
+      granted = false;
+    }
+    if (!raw) return { ...DEFAULT_PUSH_PREFERENCES, browserPushGranted: granted };
     const parsed = JSON.parse(raw) as Partial<PushPreferences>;
     return {
       ...DEFAULT_PUSH_PREFERENCES,
       ...parsed,
-      browserPushGranted:
-        typeof Notification !== 'undefined' && Notification.permission === 'granted',
+      browserPushGranted: granted,
     };
   } catch {
     return DEFAULT_PUSH_PREFERENCES;
@@ -116,13 +122,17 @@ function classifyArticleTrigger(article: NewsArticle): NotificationTriggerKind {
 
 export function matchArticleToPreferences(
   article: NewsArticle,
-  prefs: PushPreferences
+  prefs: PushPreferences,
+  lang: SupportedLanguage = 'pt'
 ): string | null {
   if (!prefs.enabled) return null;
 
   if (prefs.languageFilter !== 'all' && article.language !== prefs.languageFilter) {
     return null;
   }
+
+  const kwPrefix =
+    lang === 'en' ? 'Keyword' : lang === 'fr' ? 'Mot-clé' : lang === 'es' ? 'Palabra clave' : 'Palavra-chave';
 
   const triggerKind = classifyArticleTrigger(article);
   if (prefs.triggerKinds.length > 0 && !prefs.triggerKinds.includes(triggerKind)) {
@@ -132,7 +142,7 @@ export function matchArticleToPreferences(
       (kw) => kw.trim().length > 0 && haystack.includes(kw.trim().toLowerCase())
     );
     if (!matchedKeyword) return null;
-    return `Palavra-chave: ${matchedKeyword}`;
+    return `${kwPrefix}: ${matchedKeyword}`;
   }
 
   const haystack = `${article.title} ${article.description} ${article.competitionTag}`.toLowerCase();
@@ -141,17 +151,35 @@ export function matchArticleToPreferences(
   );
 
   if (matchedKeyword) {
-    return `Palavra-chave: ${matchedKeyword}`;
+    return `${kwPrefix}: ${matchedKeyword}`;
   }
 
   if (prefs.modalities.includes(article.modality)) {
-    const label = MODALITY_MAP[article.modality].label.pt;
+    const label = MODALITY_MAP[article.modality].label[lang];
     const prefix =
       triggerKind === 'goals_results'
-        ? 'Golos/Resultados'
+        ? lang === 'en'
+          ? 'Goals/Results'
+          : lang === 'fr'
+            ? 'Buts/Résultats'
+            : lang === 'es'
+              ? 'Goles/Resultados'
+              : 'Golos/Resultados'
         : triggerKind === 'match_start'
-          ? 'Início de Jogo'
-          : 'Notícia';
+          ? lang === 'en'
+            ? 'Kickoff'
+            : lang === 'fr'
+              ? 'Coup d’envoi'
+              : lang === 'es'
+                ? 'Inicio'
+                : 'Início de Jogo'
+          : lang === 'en'
+            ? 'News'
+            : lang === 'fr'
+              ? 'Info'
+              : lang === 'es'
+                ? 'Noticia'
+                : 'Notícia';
     return `${prefix} · ${label}`;
   }
 
@@ -160,13 +188,14 @@ export function matchArticleToPreferences(
 
 export async function dispatchBrowserPush(
   article: NewsArticle,
-  reason: string
+  reason: string,
+  lang: SupportedLanguage = 'pt'
 ): Promise<boolean> {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
     return false;
   }
 
-  const modalityLabel = MODALITY_MAP[article.modality].label.pt;
+  const modalityLabel = MODALITY_MAP[article.modality].label[lang];
   const title = `[${modalityLabel}] ${article.title}`;
   const body = `${article.sourceName} · ${reason}`;
 

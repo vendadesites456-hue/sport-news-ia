@@ -1,4 +1,6 @@
 const API_BASE_STORAGE_KEY = 'sportsnewsia_backend_url_v1';
+const DEFAULT_NATIVE_BACKEND_URL =
+  'https://ais-pre-5zotepx4a4eg7ortljb5c4-839752327045.europe-west2.run.app';
 
 export function isNativeAndroidShell(): boolean {
   if (typeof window === 'undefined') return false;
@@ -36,8 +38,8 @@ export function getApiBaseUrl(): string {
   if (saved) return saved;
 
   const envBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (isNativeAndroidShell() && envBase) {
-    return envBase;
+  if (isNativeAndroidShell()) {
+    return envBase || DEFAULT_NATIVE_BACKEND_URL;
   }
 
   return '';

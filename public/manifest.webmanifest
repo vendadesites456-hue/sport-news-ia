@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Sports News IA",
-  "short_name": "SportsNewsIA",
-  "description": "Plataforma internacional de notícias desportivas em tempo real: Futebol, Basquetebol, Ténis, Andebol e mais modalidades.",
+  "name": "ArenaPress",
+  "short_name": "ArenaPress",
+  "description": "Plataforma internacional de notícias desportivas em tempo real: Futebol, ligas africanas e PALOP, Basquetebol, Ténis, Andebol e mais modalidades.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

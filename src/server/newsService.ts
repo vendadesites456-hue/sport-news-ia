@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import {
   MODALITY_MAP,
   type AdMobConfigStatus,
@@ -6,6 +8,8 @@ import {
   type SortMode,
   type SupportedLanguage,
 } from '../shared/types.ts';
+import { fetchGroundedLaLigaNews, isGeminiConfigured } from './geminiSportsService.ts';
+import { fetchAllPriorityRssFeeds, fetchRssSource, SPORTS_RSS_FEEDS } from './rssSportsService.ts';
 
 interface RawNewsDataItem {
   article_id?: string;
@@ -42,8 +46,22 @@ interface QueryBucket {
   videoOnly?: boolean;
 }
 
+interface PersistedArchiveFile {
+  savedAt: string;
+  articles: NewsArticle[];
+}
+
+const ARCHIVE_PATH = path.resolve(process.cwd(), 'data', 'news_archive.json');
+
 // Every q / qInTitle string is <= 95 chars to comply with NewsData.io free-tier limits.
 const QUERY_BUCKETS: QueryBucket[] = [
+  {
+    key: 'futebol_laliga',
+    modalityHint: 'futebol',
+    qInTitle: '"Real Madrid" OR Barcelona OR "La Liga" OR "Atletico Madrid"',
+    language: 'pt,es,en',
+    category: 'sports',
+  },
   {
     key: 'futebol_euro_pt',
     modalityHint: 'futebol',
@@ -54,15 +72,16 @@ const QUERY_BUCKETS: QueryBucket[] = [
   {
     key: 'futebol_euro_en',
     modalityHint: 'futebol',
-    qInTitle: '"champions league" OR "premier league" OR "la liga" OR "serie a" OR bundesliga',
+    qInTitle: '"champions league" OR "premier league" OR "serie a" OR bundesliga OR "ligue 1"',
     language: 'en,es,fr',
     category: 'sports',
   },
   {
     key: 'futebol_palop',
     modalityHint: 'futebol',
-    q: 'angola OR palop OR girabola OR "petro de luanda" OR mocambique OR "cabo verde"',
+    q: 'angola OR mozambique OR "cabo verde" OR "sao tome" OR "south africa" OR girabola OR caf',
     language: 'pt,en,fr',
+    category: 'sports',
   },
   {
     key: 'basquetebol_global',
@@ -139,6 +158,16 @@ function isRelevantSportsArticle(item: RawNewsDataItem): boolean {
   const combined = `${title} ${item.description || ''}`.toLowerCase();
   for (const blocked of BLOCKED_NOISE_PATTERNS) {
     if (combined.includes(blocked)) return false;
+  }
+  const hasSportsCategory =
+    Array.isArray(item.category) &&
+    item.category.some((c) => c.toLowerCase() === 'sports');
+  if (!hasSportsCategory) {
+    const looksLikeSports =
+      /(futebol|football|soccer|gol|goal|liga|girabola|moçambola|petro|1º de agosto|campeonato|seleção|nba|basquetebol|basketball|ténis|tenis|tennis|andebol|handball|atp|wta|ufc|mma|fórmula 1|formula 1|atletismo|voleibol|boxe|rugby|basebol|caf|afcon|fifa|uefa|real madrid|barcelona)/i.test(
+        combined
+      );
+    if (!looksLikeSports) return false;
   }
   return true;
 }
@@ -230,18 +259,18 @@ function classifyArticle(
 
   // Association Football / Futebol
   if (
-    /(futebol|fútbol|soccer|champions league|premier league|la liga|serie a|bundesliga|ligue 1|girabola|palop|angola|caf|fifa|world cup|mundial|transfer|transferência|benfica|sporting|porto|real madrid|barcelona|arsenal|liverpool|manchester|chelsea|psg|bayern|flamengo|palmeiras|petro de luanda)/i.test(
+    /(futebol|fútbol|soccer|champions league|premier league|la liga|laliga|serie a|bundesliga|ligue 1|girabola|moçambola|mocambola|palop|angola|moçambique|mozambique|cabo verde|são tomé|sao tome|áfrica do sul|south africa|kaizer chiefs|orlando pirates|sundowns|betway premiership|caf|afcon|fifa|world cup|mundial|transfer|transferência|benfica|sporting|porto|real madrid|barcelona|barça|atletico|atlético|sevilla|villarreal|athletic|arsenal|liverpool|manchester|chelsea|psg|bayern|flamengo|palmeiras|petro de luanda)/i.test(
       text
     )
   ) {
-    const comp = /(angola|palop|girabola|petro de luanda|1º de agosto)/i.test(text)
-      ? 'Angola & PALOP'
-      : /champions league/i.test(text)
-        ? 'UEFA Champions League'
-        : /premier league/i.test(text)
-          ? 'Premier League'
-          : /la liga/i.test(text)
-            ? 'La Liga'
+    const comp = /(angola|palop|girabola|petro de luanda|1º de agosto|1\.º de agosto|moçambique|mocambique|mozambique|moçambola|mambas|cabo verde|tubarões azuis|são tomé|sao tome|áfrica do sul|south africa|kaizer chiefs|orlando pirates|sundowns|betway premiership|\bcaf\b|afcon)/i.test(text)
+      ? 'África & PALOP'
+      : /(la liga|laliga|real madrid|barcelona|barça|atletico|atlético|sevilla|villarreal|athletic club)/i.test(text)
+        ? 'La Liga'
+        : /champions league/i.test(text)
+          ? 'UEFA Champions League'
+          : /premier league/i.test(text)
+            ? 'Premier League'
             : /serie a/i.test(text)
               ? 'Serie A'
               : /bundesliga/i.test(text)
@@ -289,12 +318,19 @@ class SportsNewsEngine {
   private seenTitles = new Set<string>();
   private bucketLastFetched = new Map<string, number>();
   private searchLastFetched = new Map<string, number>();
+  private geminiLastFetched = 0;
+  private rssLastFetched = 0;
   private roundRobinIndex = 0;
   private lastUpdatedAt = new Date().toISOString();
   private lastRateLimitAt = 0;
   private listeners = new Set<(newArticles: NewsArticle[]) => void>();
   private bootstrapPromise: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor() {
+    this.loadArchiveFromDisk();
+  }
 
   public subscribe(listener: (newArticles: NewsArticle[]) => void): () => void {
     this.listeners.add(listener);
@@ -305,19 +341,27 @@ class SportsNewsEngine {
 
   public startBackgroundPolling(): void {
     if (this.pollTimer) return;
-    // Staggered live polling every 4 minutes to keep sports news current within API quota.
+    // Staggered live polling every 4 minutes across NewsData.io, RSS, and La Liga Grounding.
     this.pollTimer = setInterval(() => {
       const bucket = QUERY_BUCKETS[this.roundRobinIndex % QUERY_BUCKETS.length];
       this.roundRobinIndex += 1;
       void this.fetchBucket(bucket);
+
+      if (this.roundRobinIndex % 3 === 0) {
+        void this.syncRssFeeds();
+      }
+      if (this.roundRobinIndex % 4 === 0) {
+        void this.syncGeminiLaLiga();
+      }
     }, 4 * 60 * 1000);
   }
 
   public async ensureBootstrapped(): Promise<void> {
-    if (this.articlesById.size > 0) return;
+    if (this.articlesById.size >= 40) return;
     if (!this.bootstrapPromise) {
       this.bootstrapPromise = (async () => {
         const priorityKeys = [
+          'futebol_laliga',
           'futebol_euro_pt',
           'futebol_euro_en',
           'basquetebol_global',
@@ -326,7 +370,11 @@ class SportsNewsEngine {
           'sports_video',
         ];
         const buckets = QUERY_BUCKETS.filter((b) => priorityKeys.includes(b.key));
-        await Promise.all(buckets.map((b) => this.fetchBucket(b)));
+        await Promise.all([
+          ...buckets.map((b) => this.fetchBucket(b)),
+          this.syncRssFeeds(),
+          this.syncGeminiLaLiga(),
+        ]);
       })().finally(() => {
         this.bootstrapPromise = null;
       });
@@ -338,16 +386,41 @@ class SportsNewsEngine {
     await this.ensureBootstrapped();
     if (!modality || modality === 'all') return;
 
-    const existingCount = Array.from(this.articlesById.values()).filter(
+    const existing = Array.from(this.articlesById.values()).filter((a) => a.modality === modality);
+    const hasLaLiga =
+      modality === 'futebol' &&
+      existing.some((a) =>
+        /(real madrid|barcelona|barça|la liga|laliga|atletico)/i.test(
+          `${a.title} ${a.competitionTag}`
+        )
+      );
+
+    const hasAfrica =
+      modality === 'futebol' &&
+      existing.some((a) => a.competitionTag === 'África & PALOP');
+
+    if (modality === 'futebol' && (!hasLaLiga || !hasAfrica)) {
+      const laLigaBucket = QUERY_BUCKETS.find((b) => b.key === 'futebol_laliga');
+      const palopBucket = QUERY_BUCKETS.find((b) => b.key === 'futebol_palop');
+      await Promise.all([
+        !hasLaLiga && laLigaBucket ? this.fetchBucket(laLigaBucket) : Promise.resolve([]),
+        !hasAfrica && palopBucket ? this.fetchBucket(palopBucket) : Promise.resolve([]),
+        !hasLaLiga ? this.syncGeminiLaLiga() : Promise.resolve([]),
+        this.syncRssForModality('futebol'),
+      ]);
+    }
+
+    const updatedCount = Array.from(this.articlesById.values()).filter(
       (a) => a.modality === modality
     ).length;
 
-    if (existingCount >= 3) return;
+    if (updatedCount >= 6) return;
 
     const matchingBuckets = QUERY_BUCKETS.filter((b) => b.modalityHint === modality);
-    if (matchingBuckets.length > 0) {
-      await Promise.all(matchingBuckets.map((b) => this.fetchBucket(b)));
-    }
+    await Promise.all([
+      ...matchingBuckets.map((b) => this.fetchBucket(b)),
+      this.syncRssForModality(modality as ModalityId),
+    ]);
   }
 
   public async ensureVideoPopulated(): Promise<void> {
@@ -363,49 +436,74 @@ class SportsNewsEngine {
     if (cleaned.length < 3 || cleaned.length > 75) return;
 
     const localHits = this.getArticles({ search: cleaned }).articles.length;
-    if (localHits >= 3) return;
+    if (localHits >= 4) return;
 
     const last = this.searchLastFetched.get(cleaned) || 0;
-    if (Date.now() - last < 120_000) return;
+    if (Date.now() - last < 90_000) return;
     this.searchLastFetched.set(cleaned, Date.now());
 
-    await this.fetchBucket(
-      {
-        key: `search_${cleaned}`,
-        q: cleaned,
-        language: 'pt,en,fr,es',
-        category: 'sports',
-      },
-      true
-    );
+    const isLaLigaQuery =
+      /(real madrid|barcelona|barça|laliga|la liga|atletico|atlético|vinicius|yamal|mbappe|lewandowski|bellingham)/i.test(
+        cleaned
+      );
+    const isAfricanQuery =
+      /(angola|girabola|moçambique|mocambique|mozambique|cabo verde|são tomé|sao tome|áfrica do sul|south africa|palop|caf|afcon|psl|kaizer|sundowns|pirates)/i.test(
+        cleaned
+      );
+
+    await Promise.all([
+      this.fetchBucket(
+        {
+          key: `search_${cleaned}`,
+          qInTitle: cleaned,
+          language: 'pt,en,fr,es',
+          category: 'sports',
+        },
+        true
+      ),
+      isLaLigaQuery ? this.syncGeminiLaLiga(searchTerm.trim(), true) : Promise.resolve([]),
+      isLaLigaQuery || isAfricanQuery ? this.syncRssForModality('futebol') : Promise.resolve([]),
+    ]);
   }
 
   public async refreshNow(modality?: string): Promise<{ added: NewsArticle[]; rateLimited: boolean }> {
     const now = Date.now();
+    const rssPromise = this.syncRssFeeds(true);
+    const geminiPromise =
+      !modality || modality === 'all' || modality === 'futebol'
+        ? this.syncGeminiLaLiga('Real Madrid, FC Barcelona e La Liga', true)
+        : Promise.resolve([]);
+
     if (now - this.lastRateLimitAt < 60_000) {
-      return { added: [], rateLimited: true };
+      const [rssAdded, geminiAdded] = await Promise.all([rssPromise, geminiPromise]);
+      return {
+        added: [...rssAdded, ...geminiAdded],
+        rateLimited: rssAdded.length === 0 && geminiAdded.length === 0,
+      };
     }
 
     let bucket: QueryBucket;
     if (modality && modality !== 'all') {
+      const matching = QUERY_BUCKETS.filter((b) => b.modalityHint === modality);
       bucket =
-        QUERY_BUCKETS.find((b) => b.modalityHint === modality) ||
+        matching[this.roundRobinIndex % Math.max(1, matching.length)] ||
         QUERY_BUCKETS[this.roundRobinIndex % QUERY_BUCKETS.length];
+      this.roundRobinIndex += 1;
     } else {
       bucket = QUERY_BUCKETS[this.roundRobinIndex % QUERY_BUCKETS.length];
       this.roundRobinIndex += 1;
     }
 
-    const lastFetch = this.bucketLastFetched.get(bucket.key) || 0;
-    if (now - lastFetch < 20_000) {
-      bucket = QUERY_BUCKETS[(this.roundRobinIndex + 1) % QUERY_BUCKETS.length];
-      this.roundRobinIndex += 1;
-    }
+    const [ndAdded, rssAdded, geminiAdded] = await Promise.all([
+      this.fetchBucket(bucket, true),
+      rssPromise,
+      geminiPromise,
+    ]);
 
-    const added = await this.fetchBucket(bucket, true);
+    const added = [...ndAdded, ...rssAdded, ...geminiAdded];
     return {
       added,
-      rateLimited: Date.now() - this.lastRateLimitAt < 5_000,
+      rateLimited: Date.now() - this.lastRateLimitAt < 5_000 && added.length === 0,
     };
   }
 
@@ -421,40 +519,59 @@ class SportsNewsEngine {
     lastUpdatedAt: string;
     totalCached: number;
     rateLimited: boolean;
+    archiveFallbackUsed: boolean;
   } {
-    let list = Array.from(this.articlesById.values());
+    const applyBaseFilters = (ignoreDateWindow: boolean): NewsArticle[] => {
+      let list = Array.from(this.articlesById.values());
 
-    if (filters?.videoOnly) {
-      list = list.filter((a) => Boolean(a.videoUrl));
-    }
+      if (filters?.videoOnly) {
+        list = list.filter((a) => Boolean(a.videoUrl));
+      }
 
-    if (filters?.modality && filters.modality !== 'all') {
-      list = list.filter((a) => a.modality === filters.modality);
-    }
+      if (filters?.modality && filters.modality !== 'all') {
+        list = list.filter((a) => a.modality === filters.modality);
+      }
 
-    if (filters?.language && filters.language !== 'all') {
-      list = list.filter((a) => a.language === filters.language);
-    }
+      if (filters?.language && filters.language !== 'all') {
+        list = list.filter((a) => a.language === filters.language);
+      }
 
-    if (filters?.dateWindow === '24h') {
-      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-      list = list.filter((a) => Date.parse(a.pubDate) >= cutoff);
-    } else if (filters?.dateWindow === '7d') {
-      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-      list = list.filter((a) => Date.parse(a.pubDate) >= cutoff);
-    }
+      if (!ignoreDateWindow) {
+        if (filters?.dateWindow === '24h') {
+          const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+          list = list.filter((a) => Date.parse(a.pubDate) >= cutoff);
+        } else if (filters?.dateWindow === '7d') {
+          const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+          list = list.filter((a) => Date.parse(a.pubDate) >= cutoff);
+        }
+      }
 
-    if (filters?.search && filters.search.trim().length > 0) {
-      const q = filters.search.trim().toLowerCase();
-      list = list.filter(
-        (a) =>
-          a.title.toLowerCase().includes(q) ||
-          a.description.toLowerCase().includes(q) ||
-          a.competitionTag.toLowerCase().includes(q) ||
-          a.sourceName.toLowerCase().includes(q) ||
-          a.country.some((c) => c.toLowerCase().includes(q)) ||
-          a.keywords.some((k) => k.toLowerCase().includes(q))
-      );
+      if (filters?.search && filters.search.trim().length > 0) {
+        const q = filters.search.trim().toLowerCase();
+        list = list.filter(
+          (a) =>
+            a.title.toLowerCase().includes(q) ||
+            a.description.toLowerCase().includes(q) ||
+            a.competitionTag.toLowerCase().includes(q) ||
+            a.sourceName.toLowerCase().includes(q) ||
+            a.country.some((c) => c.toLowerCase().includes(q)) ||
+            a.keywords.some((k) => k.toLowerCase().includes(q))
+        );
+      }
+
+      return list;
+    };
+
+    let archiveFallbackUsed = false;
+    let list = applyBaseFilters(false);
+
+    // Ensure older archived news are shown whenever a recent date window (24h/7d) yields 0 results
+    if (list.length === 0 && (filters?.dateWindow === '24h' || filters?.dateWindow === '7d')) {
+      const archived = applyBaseFilters(true);
+      if (archived.length > 0) {
+        list = archived;
+        archiveFallbackUsed = true;
+      }
     }
 
     if (filters?.sort === 'relevance') {
@@ -473,6 +590,7 @@ class SportsNewsEngine {
       lastUpdatedAt: this.lastUpdatedAt,
       totalCached: this.articlesById.size,
       rateLimited: Date.now() - this.lastRateLimitAt < 60_000,
+      archiveFallbackUsed,
     };
   }
 
@@ -508,10 +626,85 @@ class SportsNewsEngine {
     };
   }
 
+  public isPrimarySourceConfigured(): boolean {
+    return Boolean(process.env.NEWSDATA_API_KEY) || isGeminiConfigured() || this.articlesById.size > 0;
+  }
+
+  public async seedAllSourcesNow(): Promise<number> {
+    await Promise.all([
+      ...QUERY_BUCKETS.map((b) => this.fetchBucket(b, true)),
+      this.syncRssFeeds(true),
+      this.syncGeminiLaLiga('Real Madrid, FC Barcelona, Atlético de Madrid e La Liga', true),
+    ]);
+    this.persistArchiveNow();
+    return this.articlesById.size;
+  }
+
+  private async syncRssFeeds(force = false): Promise<NewsArticle[]> {
+    const now = Date.now();
+    if (!force && now - this.rssLastFetched < 5 * 60 * 1000) {
+      return [];
+    }
+    this.rssLastFetched = now;
+    const articles = await fetchAllPriorityRssFeeds();
+    return this.ingestArticles(articles);
+  }
+
+  private async syncRssForModality(modality: ModalityId): Promise<NewsArticle[]> {
+    const matching = SPORTS_RSS_FEEDS.filter((f) => f.modality === modality);
+    if (matching.length === 0) return [];
+    const settled = await Promise.allSettled(matching.map((f) => fetchRssSource(f, 15)));
+    const gathered: NewsArticle[] = [];
+    for (const s of settled) {
+      if (s.status === 'fulfilled') gathered.push(...s.value);
+    }
+    return this.ingestArticles(gathered);
+  }
+
+  private async syncGeminiLaLiga(
+    focus = 'Real Madrid, FC Barcelona, Atlético de Madrid e La Liga',
+    force = false
+  ): Promise<NewsArticle[]> {
+    const now = Date.now();
+    if (!force && now - this.geminiLastFetched < 10 * 60 * 1000) {
+      return [];
+    }
+    this.geminiLastFetched = now;
+    const items = await fetchGroundedLaLigaNews(focus);
+    return this.ingestArticles(items);
+  }
+
+  private ingestArticles(incoming: NewsArticle[]): NewsArticle[] {
+    const newlyAdded: NewsArticle[] = [];
+
+    for (const article of incoming) {
+      const title = (article.title || '').trim();
+      const normalizedTitleKey = title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 72);
+      if (!article.id || !title || !article.link) continue;
+      if (this.articlesById.has(article.id) || this.seenTitles.has(normalizedTitleKey)) {
+        continue;
+      }
+
+      this.articlesById.set(article.id, article);
+      this.seenTitles.add(normalizedTitleKey);
+      newlyAdded.push(article);
+    }
+
+    if (newlyAdded.length > 0) {
+      this.lastUpdatedAt = new Date().toISOString();
+      this.trimStore();
+      this.scheduleDiskSave();
+      for (const listener of this.listeners) {
+        listener(newlyAdded);
+      }
+    }
+
+    return newlyAdded;
+  }
+
   private async fetchBucket(bucket: QueryBucket, force = false): Promise<NewsArticle[]> {
     const apiKey = process.env.NEWSDATA_API_KEY;
     if (!apiKey) {
-      console.error('[SportsNewsEngine] NEWSDATA_API_KEY não configurada no servidor.');
       return [];
     }
 
@@ -544,6 +737,7 @@ class SportsNewsEngine {
     try {
       const res = await fetch(url.toString(), {
         headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
       });
 
       if (res.status === 429) {
@@ -563,18 +757,14 @@ class SportsNewsEngine {
         return [];
       }
 
-      const newlyAdded: NewsArticle[] = [];
+      const mapped: NewsArticle[] = [];
 
       for (const raw of payload.results) {
         if (!isRelevantSportsArticle(raw)) continue;
 
         const id = raw.article_id || raw.link || '';
         const title = (raw.title || '').trim();
-        const normalizedTitleKey = title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 72);
-
-        if (!id || !title || this.articlesById.has(id) || this.seenTitles.has(normalizedTitleKey)) {
-          continue;
-        }
+        if (!id || !title) continue;
 
         const description = cleanDescription(raw.description, title);
         const keywords = Array.isArray(raw.keywords) ? raw.keywords.slice(0, 6) : [];
@@ -585,7 +775,7 @@ class SportsNewsEngine {
           bucket
         );
 
-        const article: NewsArticle = {
+        mapped.push({
           id,
           title,
           description,
@@ -602,22 +792,10 @@ class SportsNewsEngine {
           competitionTag,
           keywords,
           relevanceScore,
-        };
-
-        this.articlesById.set(id, article);
-        this.seenTitles.add(normalizedTitleKey);
-        newlyAdded.push(article);
+        });
       }
 
-      if (newlyAdded.length > 0) {
-        this.lastUpdatedAt = new Date().toISOString();
-        this.trimStore();
-        for (const listener of this.listeners) {
-          listener(newlyAdded);
-        }
-      }
-
-      return newlyAdded;
+      return this.ingestArticles(mapped);
     } catch (err) {
       console.error(`[SportsNewsEngine] Falha ao consultar ${bucket.key}:`, err);
       return [];
@@ -625,12 +803,60 @@ class SportsNewsEngine {
   }
 
   private trimStore(): void {
-    if (this.articlesById.size <= 350) return;
+    if (this.articlesById.size <= 750) return;
     const sorted = Array.from(this.articlesById.values()).sort(
       (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
     );
-    const keep = sorted.slice(0, 300);
+    const keep = sorted.slice(0, 700);
     this.articlesById = new Map(keep.map((a) => [a.id, a]));
+  }
+
+  private loadArchiveFromDisk(): void {
+    try {
+      if (!fs.existsSync(ARCHIVE_PATH)) return;
+      const raw = fs.readFileSync(ARCHIVE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw) as PersistedArchiveFile;
+      if (!Array.isArray(parsed?.articles)) return;
+
+      for (const item of parsed.articles) {
+        if (!item?.id || !item?.title || !item?.link) continue;
+        if (/(minttics|investimentos públicos|desenvolvimento de angola)/i.test(item.title)) continue;
+        this.articlesById.set(item.id, item);
+        const key = item.title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 72);
+        if (key) this.seenTitles.add(key);
+      }
+      if (parsed.savedAt) {
+        this.lastUpdatedAt = parsed.savedAt;
+      }
+    } catch (err) {
+      console.warn('[SportsNewsEngine] Não foi possível carregar arquivo em disco:', err);
+    }
+  }
+
+  private scheduleDiskSave(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.persistArchiveNow();
+    }, 1500);
+  }
+
+  public persistArchiveNow(): void {
+    try {
+      const dir = path.dirname(ARCHIVE_PATH);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const sorted = Array.from(this.articlesById.values())
+        .sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate))
+        .slice(0, 700);
+      const payload: PersistedArchiveFile = {
+        savedAt: this.lastUpdatedAt,
+        articles: sorted,
+      };
+      fs.writeFileSync(ARCHIVE_PATH, JSON.stringify(payload, null, 2), 'utf-8');
+    } catch {
+      // Ignore read-only filesystem errors in ephemeral environments
+    }
   }
 }
 

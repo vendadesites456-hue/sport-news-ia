@@ -16,6 +16,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import type { LanguagePreference } from '../i18n/index.ts';
 import {
   MODALITIES,
   MODALITY_MAP,
@@ -27,7 +28,7 @@ import {
   type PushPreferences,
   type SupportedLanguage,
 } from '../shared/types.ts';
-import { formatRelativeTimePt } from '../utils/formatters.ts';
+import { formatRelativeTime } from '../utils/formatters.ts';
 import {
   getApiBaseUrl,
   getSavedBackendUrl,
@@ -44,7 +45,9 @@ export interface ReadHistoryItem {
 
 interface ProfileViewProps {
   language: SupportedLanguage;
-  onChangeLanguage: (lang: SupportedLanguage) => void;
+  languagePref: LanguagePreference;
+  detectionSource: 'manual' | 'device' | 'timezone' | 'fallback';
+  onChangeLanguagePref: (pref: LanguagePreference) => void;
   isDark: boolean;
   onToggleDark: () => void;
   savedArticles: NewsArticle[];
@@ -65,7 +68,9 @@ interface ProfileViewProps {
 
 export function ProfileView({
   language,
-  onChangeLanguage,
+  languagePref,
+  detectionSource,
+  onChangeLanguagePref,
   isDark,
   onToggleDark,
   savedArticles,
@@ -134,7 +139,7 @@ export function ProfileView({
             {t.profileTitle}
           </h1>
           <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-            Gerencie alertas desportivos, favoritos, histórico de leitura, idioma e estado Play Store / AdMob.
+            {t.profileSubtitle}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -207,15 +212,15 @@ export function ProfileView({
               <div className="flex items-center gap-2">
                 <Bell className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
                 <h2 className="font-display text-base font-bold text-neutral-950 dark:text-white">
-                  Alertas Push em Tempo Real
+                  {t.pushTitle}
                 </h2>
               </div>
               <p className="text-xs text-neutral-600 dark:text-neutral-400">
                 {permissionStatus === 'granted'
-                  ? 'Notificações do navegador ativas. Receberá alertas das suas modalidades favoritas mesmo em segundo plano.'
+                  ? t.pushGrantedDesc
                   : permissionStatus === 'denied'
-                    ? 'Permissão bloqueada no navegador. Os alertas continuam disponíveis na caixa abaixo.'
-                    : 'Ative as notificações do navegador para receber alertas imediatos de golos, início de jogos e notícias urgentes.'}
+                    ? t.pushDeniedDesc
+                    : t.pushDefaultDesc}
               </p>
               <div className="flex flex-wrap gap-2">
                 {permissionStatus === 'default' && (
@@ -224,7 +229,7 @@ export function ProfileView({
                     onClick={() => void onRequestBrowserPermission()}
                     className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors"
                   >
-                    Ativar notificações do navegador
+                    {t.enableBrowserPush}
                   </button>
                 )}
                 <button
@@ -232,7 +237,7 @@ export function ProfileView({
                   onClick={onTestPush}
                   className="px-4 py-2 text-xs font-medium border border-neutral-300 dark:border-neutral-700 rounded-lg text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
                 >
-                  Testar alerta com notícia atual
+                  {t.testAlertBtn}
                 </button>
               </div>
             </div>
@@ -241,7 +246,7 @@ export function ProfileView({
             <div className="p-5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131922] space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                  Tipos de Alerta Desportivo
+                  {t.triggerTypesTitle}
                 </h3>
                 <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                   <input
@@ -252,16 +257,16 @@ export function ProfileView({
                     }
                     className="w-4 h-4 accent-emerald-700"
                   />
-                  <span>Ativar sistema</span>
+                  <span>{t.enableSystem}</span>
                 </label>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {(
                   [
-                    { id: 'goals_results', label: 'Golos e Resultados' },
-                    { id: 'breaking_news', label: 'Notícias Importantes' },
-                    { id: 'match_start', label: 'Início de Jogos' },
+                    { id: 'goals_results', label: t.triggerGoalsResults },
+                    { id: 'breaking_news', label: t.triggerBreakingNews },
+                    { id: 'match_start', label: t.triggerMatchStart },
                   ] as const
                 ).map((item) => {
                   const active = pushPrefs.triggerKinds.includes(item.id);
@@ -290,7 +295,7 @@ export function ProfileView({
                   ) : (
                     <VolumeX className="w-4 h-4 text-neutral-400" />
                   )}
-                  Sinal sonoro discreto nos alertas
+                  {t.subtleSoundLabel}
                 </span>
                 <input
                   type="checkbox"
@@ -307,7 +312,7 @@ export function ProfileView({
             <div className="p-5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131922] space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                  Modalidades Favoritas (12)
+                  {t.favoriteModalitiesTitle}
                 </h3>
                 <button
                   type="button"
@@ -321,8 +326,8 @@ export function ProfileView({
                   className="text-xs font-semibold text-emerald-700 dark:text-emerald-400"
                 >
                   {pushPrefs.modalities.length === MODALITIES.length
-                    ? 'Desmarcar todas'
-                    : 'Selecionar todas'}
+                    ? t.unselectAll
+                    : t.selectAll}
                 </button>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -350,14 +355,14 @@ export function ProfileView({
             {/* Custom Keywords */}
             <div className="p-5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131922] space-y-3">
               <h3 className="font-display text-sm font-bold text-neutral-900 dark:text-neutral-100">
-                Equipas, Jogadores e Competições Seguidas
+                {t.followedKeywordsTitle}
               </h3>
               <form onSubmit={handleAddKeyword} className="flex gap-2">
                 <input
                   type="text"
                   value={keywordInput}
                   onChange={(e) => setKeywordInput(e.target.value)}
-                  placeholder="Ex: Petro de Luanda, Benfica, Lakers, Alcaraz..."
+                  placeholder={t.keywordPlaceholder}
                   className="flex-1 px-3 py-2 text-xs rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100"
                 />
                 <button
@@ -365,7 +370,7 @@ export function ProfileView({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Seguir
+                  {t.followBtn}
                 </button>
               </form>
               <div className="flex flex-wrap gap-2">
@@ -394,7 +399,7 @@ export function ProfileView({
             <div className="p-5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131922] space-y-4">
               <div className="flex items-center justify-between border-b border-neutral-200 dark:border-neutral-800 pb-3">
                 <h3 className="font-display text-base font-bold text-neutral-950 dark:text-white">
-                  Alertas Recebidos
+                  {t.alertsInboxTitle}
                 </h3>
                 {alertLogs.length > 0 && (
                   <div className="flex items-center gap-3 text-xs">
@@ -403,14 +408,14 @@ export function ProfileView({
                       onClick={onMarkAllAlertsRead}
                       className="font-medium text-emerald-700 dark:text-emerald-400"
                     >
-                      Marcar lidos
+                      {t.markAllRead}
                     </button>
                     <button
                       type="button"
                       onClick={onClearAlertLogs}
                       className="text-neutral-500 hover:text-rose-600"
                     >
-                      Limpar
+                      {t.clearBtn}
                     </button>
                   </div>
                 )}
@@ -418,7 +423,7 @@ export function ProfileView({
 
               {alertLogs.length === 0 ? (
                 <p className="py-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-                  Ainda não foram recebidos alertas nesta sessão. Use o botão de teste para validar.
+                  {t.alertsEmpty}
                 </p>
               ) : (
                 <div className="divide-y divide-neutral-200 dark:divide-neutral-800 max-h-[540px] overflow-y-auto">
@@ -436,7 +441,7 @@ export function ProfileView({
                           {log.matchedReason}
                         </span>
                         <span className="font-mono-tabular text-neutral-400">
-                          {formatRelativeTimePt(log.triggeredAt)}
+                          {formatRelativeTime(log.triggeredAt, language)}
                         </span>
                       </div>
                       <p className="text-xs sm:text-sm font-semibold text-neutral-900 dark:text-neutral-100 line-clamp-2">
@@ -458,10 +463,10 @@ export function ProfileView({
             <div className="py-12 text-center space-y-2">
               <Bookmark className="w-7 h-7 mx-auto text-neutral-400" />
               <p className="text-sm font-semibold text-neutral-800 dark:text-neutral-200">
-                Nenhuma notícia guardada nos favoritos
+                {t.favoritesEmptyTitle}
               </p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Guarde qualquer notícia desportiva para consultar rapidamente mais tarde.
+                {t.favoritesEmptyDesc}
               </p>
             </div>
           ) : (
@@ -480,7 +485,7 @@ export function ProfileView({
                       {' · '}
                       <span>{art.sourceName}</span>
                       {' · '}
-                      <span className="font-mono-tabular">{formatRelativeTimePt(art.pubDate)}</span>
+                      <span className="font-mono-tabular">{formatRelativeTime(art.pubDate, language)}</span>
                     </div>
                     <h3 className="font-display text-base font-bold text-neutral-950 dark:text-white hover:text-emerald-700">
                       {art.title}
@@ -489,7 +494,7 @@ export function ProfileView({
                   <button
                     type="button"
                     onClick={() => onRemoveSaved(art)}
-                    aria-label="Remover dos favoritos"
+                    aria-label={t.removeFavoriteAria}
                     className="p-2 text-neutral-400 hover:text-rose-600 rounded-lg"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -506,7 +511,7 @@ export function ProfileView({
         <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131922] p-5 space-y-4">
           <div className="flex items-center justify-between border-b border-neutral-200 dark:border-neutral-800 pb-3">
             <h2 className="font-display text-base font-bold text-neutral-950 dark:text-white">
-              Histórico de Notícias Lidas
+              {t.historyTitle}
             </h2>
             {readHistory.length > 0 && (
               <button
@@ -514,7 +519,7 @@ export function ProfileView({
                 onClick={onClearHistory}
                 className="text-xs font-medium text-neutral-500 hover:text-rose-600"
               >
-                Limpar histórico
+                {t.clearHistory}
               </button>
             )}
           </div>
@@ -523,10 +528,10 @@ export function ProfileView({
             <div className="py-10 text-center space-y-2">
               <Clock className="w-7 h-7 mx-auto text-neutral-400" />
               <p className="text-sm font-semibold text-neutral-800 dark:text-neutral-200">
-                O seu histórico de leitura está vazio
+                {t.historyEmptyTitle}
               </p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                As notícias que abrir para leitura ficam registadas aqui automaticamente.
+                {t.historyEmptyDesc}
               </p>
             </div>
           ) : (
@@ -543,7 +548,7 @@ export function ProfileView({
                       {MODALITY_MAP[item.article.modality].label[language]} · {item.article.sourceName}
                     </span>
                     <span className="font-mono-tabular">
-                      Lida {formatRelativeTimePt(item.readAt)}
+                      {t.readPrefix} {formatRelativeTime(item.readAt, language)}
                     </span>
                   </div>
                   <p className="font-display text-sm font-bold text-neutral-950 dark:text-white">
@@ -564,9 +569,31 @@ export function ProfileView({
             <div className="flex items-center gap-2">
               <Globe className="w-4 h-4 text-blue-700 dark:text-blue-400" />
               <h2 className="font-display text-base font-bold text-neutral-950 dark:text-white">
-                Idioma da Interface
+                {t.uiLanguageTitle}
               </h2>
             </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => onChangeLanguagePref('auto')}
+                className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold text-left flex items-center justify-between gap-2 transition-colors ${
+                  languagePref === 'auto'
+                    ? 'border-emerald-700 bg-emerald-700 text-white'
+                    : 'border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300'
+                }`}
+              >
+                <span>{t.autoLanguageOption}</span>
+                <span className="uppercase font-mono-tabular opacity-90">{language}</span>
+              </button>
+
+              {languagePref === 'auto' && (
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  {t.autoLanguageActiveHint} ({detectionSource})
+                </p>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {(
                 [
@@ -579,9 +606,9 @@ export function ProfileView({
                 <button
                   key={lang.id}
                   type="button"
-                  onClick={() => onChangeLanguage(lang.id)}
+                  onClick={() => onChangeLanguagePref(lang.id)}
                   className={`py-2 px-3 rounded-lg border text-xs font-semibold transition-colors ${
-                    language === lang.id
+                    languagePref === lang.id
                       ? 'border-emerald-700 bg-emerald-700 text-white'
                       : 'border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300'
                   }`}
@@ -593,20 +620,20 @@ export function ProfileView({
 
             <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
               <h3 className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-                Preparação Google Play Store (PWA / TWA)
+                {t.playStorePrepTitle}
               </h3>
               <ul className="text-xs text-neutral-600 dark:text-neutral-400 space-y-1.5">
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Web App Manifest (`SportsNewsIA`) e Service Worker offline ativos</span>
+                  <span>{t.pwaManifestActive}</span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Ícones PNG 192x192, 512x512, maskable e Apple Touch configurados</span>
+                  <span>{t.pwaIconsReady}</span>
                 </li>
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Modelo `/.well-known/assetlinks.json` pronto para assinatura SHA-256 TWA</span>
+                  <span>{t.twaAssetlinksReady}</span>
                 </li>
               </ul>
             </div>
@@ -614,14 +641,14 @@ export function ProfileView({
             <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-                  Servidor Backend para APK Android (Capacitor)
+                  {t.androidBackendTitle}
                 </h3>
                 <span className="text-[11px] font-mono-tabular text-neutral-500">
-                  {isNativeAndroidShell() ? 'Android Nativo' : 'Web Browser'}
+                  {isNativeAndroidShell() ? t.androidNativeLabel : t.webBrowserLabel}
                 </span>
               </div>
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                Ao gerar o APK no Android Studio, indique aqui (ou em VITE_API_BASE_URL) o endereço HTTPS do seu servidor publicado para o APK carregar as notícias.
+                {t.androidBackendHelp}
               </p>
               <form
                 onSubmit={(e) => {
@@ -643,7 +670,7 @@ export function ProfileView({
                   type="submit"
                   className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-700 text-white hover:bg-emerald-800 whitespace-nowrap"
                 >
-                  {backendSavedToast ? 'Guardado' : 'Guardar URL'}
+                  {backendSavedToast ? t.savedLabel : t.saveUrlBtn}
                 </button>
               </form>
             </div>
@@ -654,20 +681,16 @@ export function ProfileView({
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
               <h2 className="font-display text-base font-bold text-neutral-950 dark:text-white">
-                Validação Google AdMob
+                {t.adMobTitle}
               </h2>
             </div>
 
             <div className="p-3.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 text-xs space-y-1.5">
               <div className="flex items-center gap-1.5 font-semibold">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>Verificação do identificador fornecido</span>
+                <span>{t.adMobNoticeTitle}</span>
               </div>
-              <p>
-                O código <span className="font-mono-tabular font-semibold">pub_1879d17795b24cc2b5e296f76bf52b27</span> corresponde a uma chave da API <strong>NewsData.io</strong> (mantida apenas no servidor de notícias). IDs oficiais do Google AdMob seguem os formatos{' '}
-                <span className="font-mono-tabular">ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY</span> (App ID) e{' '}
-                <span className="font-mono-tabular">ca-app-pub-XXXXXXXXXXXXXXXX/ZZZZZZZZZZ</span> (Bloco de anúncio).
-              </p>
+              <p>{t.adMobNoticeBody}</p>
             </div>
 
             <dl className="divide-y divide-neutral-200 dark:divide-neutral-800 text-xs">
@@ -675,11 +698,11 @@ export function ProfileView({
                 <dt className="text-neutral-600 dark:text-neutral-400">ADMOB_APP_ID</dt>
                 <dd className="font-mono-tabular font-semibold">
                   {adMobStatus?.appIdValid ? (
-                    <span className="text-emerald-600">Válido</span>
+                    <span className="text-emerald-600">{t.statusValid}</span>
                   ) : adMobStatus?.hasAppId ? (
-                    <span className="text-rose-600">Formato inválido</span>
+                    <span className="text-rose-600">{t.statusInvalidFormat}</span>
                   ) : (
-                    <span className="text-neutral-500">Não configurado</span>
+                    <span className="text-neutral-500">{t.statusNotConfigured}</span>
                   )}
                 </dd>
               </div>
@@ -687,11 +710,11 @@ export function ProfileView({
                 <dt className="text-neutral-600 dark:text-neutral-400">ADMOB_BANNER_UNIT_ID</dt>
                 <dd className="font-mono-tabular font-semibold">
                   {adMobStatus?.bannerUnitIdValid ? (
-                    <span className="text-emerald-600">Válido</span>
+                    <span className="text-emerald-600">{t.statusValid}</span>
                   ) : adMobStatus?.hasBannerUnitId ? (
-                    <span className="text-rose-600">Formato inválido</span>
+                    <span className="text-rose-600">{t.statusInvalidFormat}</span>
                   ) : (
-                    <span className="text-neutral-500">Não configurado</span>
+                    <span className="text-neutral-500">{t.statusNotConfigured}</span>
                   )}
                 </dd>
               </div>
@@ -699,11 +722,11 @@ export function ProfileView({
                 <dt className="text-neutral-600 dark:text-neutral-400">ADMOB_INTERSTITIAL_UNIT_ID</dt>
                 <dd className="font-mono-tabular font-semibold">
                   {adMobStatus?.interstitialUnitIdValid ? (
-                    <span className="text-emerald-600">Válido</span>
+                    <span className="text-emerald-600">{t.statusValid}</span>
                   ) : adMobStatus?.hasInterstitialUnitId ? (
-                    <span className="text-rose-600">Formato inválido</span>
+                    <span className="text-rose-600">{t.statusInvalidFormat}</span>
                   ) : (
-                    <span className="text-neutral-500">Não configurado</span>
+                    <span className="text-neutral-500">{t.statusNotConfigured}</span>
                   )}
                 </dd>
               </div>

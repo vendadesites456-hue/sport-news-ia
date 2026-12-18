@@ -4,7 +4,8 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { newsEngine } from './src/server/newsService.ts';
-import type { NewsArticle, SortMode } from './src/shared/types.ts';
+import { translateArticlesBatch } from './src/server/geminiTranslateService.ts';
+import type { NewsArticle, SortMode, SupportedLanguage } from './src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,21 +15,11 @@ const app = express();
 
 app.use(express.json());
 
-// Allow requests from Android Capacitor WebView origins and hosted web apps
+// Allow requests from any browser origin, Android Capacitor WebView, or hosted mirror
 app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (
-    origin &&
-    (origin === 'https://localhost' ||
-      origin === 'http://localhost' ||
-      origin === 'capacitor://localhost' ||
-      origin.startsWith('http://localhost:') ||
-      origin.endsWith('.run.app'))
-  ) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  }
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
@@ -40,7 +31,7 @@ app.use((req, res, next) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    configured: Boolean(process.env.NEWSDATA_API_KEY),
+    configured: newsEngine.isPrimarySourceConfigured(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -48,11 +39,56 @@ app.get('/api/health', (_req, res) => {
 // Public non-secret configuration status (AdMob validation + capabilities)
 app.get('/api/config', (_req, res) => {
   res.json({
-    appName: 'Sports News IA',
-    newsConfigured: Boolean(process.env.NEWSDATA_API_KEY),
+    appName: 'ArenaPress',
+    newsConfigured: newsEngine.isPrimarySourceConfigured(),
     liveScoresAvailable: false,
     adMob: newsEngine.getAdMobStatus(),
   });
+});
+
+// Search engine discoverability: robots.txt & sitemap.xml
+app.get('/robots.txt', (req, res) => {
+  const baseUrl =
+    (process.env.APP_URL || '').replace(/\/+$/, '') ||
+    `${req.protocol}://${req.get('host')}`;
+  res.type('text/plain').send(
+    `User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${baseUrl}/sitemap.xml\n`
+  );
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  const baseUrl =
+    (process.env.APP_URL || '').replace(/\/+$/, '') ||
+    `${req.protocol}://${req.get('host')}`;
+  const today = new Date().toISOString().split('T')[0];
+  const paths = [
+    '/',
+    '/?modality=futebol',
+    '/?modality=basquetebol',
+    '/?modality=tenis',
+    '/?modality=andebol',
+    '/?modality=voleibol',
+    '/?modality=atletismo',
+    '/?modality=formula1',
+    '/?modality=boxe',
+    '/?modality=mma',
+    '/?modality=rugby',
+    '/?modality=basebol',
+    '/?modality=outros',
+  ];
+  const urlsXml = paths
+    .map((p, idx) => {
+      const escaped = `${baseUrl}${p}`.replace(/&/g, '&amp;');
+      const priority = idx === 0 ? '1.0' : idx <= 4 ? '0.9' : '0.7';
+      return `  <url>\n    <loc>${escaped}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>hourly</changefreq>\n    <priority>${priority}</priority>\n  </url>`;
+    })
+    .join('\n');
+
+  res
+    .type('application/xml')
+    .send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlsXml}\n</urlset>\n`
+    );
 });
 
 // Filtered sports news feed
@@ -88,7 +124,7 @@ app.get('/api/news', async (req, res) => {
 
     res.json({
       ...data,
-      apiStatus: process.env.NEWSDATA_API_KEY ? 'ok' : 'degraded',
+      apiStatus: newsEngine.isPrimarySourceConfigured() ? 'ok' : 'degraded',
     });
   } catch (err) {
     console.error('[API /api/news] Erro:', err);
@@ -113,6 +149,54 @@ app.post('/api/news/refresh', async (req, res) => {
   } catch (err) {
     console.error('[API /api/news/refresh] Erro:', err);
     res.status(500).json({ error: 'Falha ao atualizar o feed desportivo.' });
+  }
+});
+
+// Batch sports news translation via Gemini Interactions API
+app.post('/api/translate', async (req, res) => {
+  try {
+    const rawLang = req.body?.targetLanguage;
+    const targetLanguage: SupportedLanguage | null =
+      rawLang === 'pt' || rawLang === 'en' || rawLang === 'fr' || rawLang === 'es'
+        ? rawLang
+        : null;
+
+    if (!targetLanguage) {
+      res.status(400).json({ error: 'Idioma de destino inválido.' });
+      return;
+    }
+
+    const rawItems: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
+    const items = rawItems
+      .filter(
+        (item: unknown): item is { id: string; title: string; description?: string } =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as { id?: unknown }).id === 'string' &&
+          typeof (item as { title?: unknown }).title === 'string'
+      )
+      .slice(0, 12)
+      .map((item) => ({
+        id: item.id.trim(),
+        title: item.title.trim(),
+        description: typeof item.description === 'string' ? item.description.trim() : '',
+      }))
+      .filter((item) => item.id.length > 0 && item.title.length > 0);
+
+    if (items.length === 0) {
+      res.json({ targetLanguage, translations: {} });
+      return;
+    }
+
+    const translations = await translateArticlesBatch(targetLanguage, items);
+    res.json({ targetLanguage, translations });
+  } catch (err) {
+    console.warn('[API /api/translate] Fallback silencioso:', err);
+    res.json({
+      targetLanguage: req.body?.targetLanguage || 'pt',
+      translations: {},
+      fallback: true,
+    });
   }
 });
 
@@ -177,7 +261,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sports News IA server running at http://0.0.0.0:${PORT}`);
+    console.log(`ArenaPress server running at http://0.0.0.0:${PORT}`);
     newsEngine.startBackgroundPolling();
     void newsEngine.ensureBootstrapped();
   });

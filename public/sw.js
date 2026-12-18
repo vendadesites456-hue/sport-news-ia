@@ -1,8 +1,8 @@
-const CACHE_NAME = 'sports-news-ia-v1';
+const CACHE_NAME = 'sports-news-ia-v2';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
-  '/icon.svg',
+  '/assets/aistudio/image_251fe1e5__1__a87ad51c.jpg',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
   '/apple-touch-icon.png',

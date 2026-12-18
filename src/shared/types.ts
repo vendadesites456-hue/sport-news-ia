@@ -189,11 +189,48 @@ export const PRIORITY_COMPETITIONS: Record<'futebol' | 'basquetebol' | 'tenis' |
     { id: 'all', label: 'Todas as competições', queryTerms: [] },
     { id: 'ucl', label: 'UEFA Champions League', queryTerms: ['champions league', 'uefa'] },
     { id: 'premier', label: 'Premier League', queryTerms: ['premier league', 'arsenal', 'liverpool', 'manchester', 'chelsea'] },
-    { id: 'laliga', label: 'La Liga', queryTerms: ['la liga', 'real madrid', 'barcelona', 'atletico'] },
+    { id: 'laliga', label: 'La Liga', queryTerms: ['la liga', 'laliga', 'real madrid', 'barcelona', 'barça', 'atletico', 'atlético', 'sevilla', 'athletic', 'villarreal', 'betis', 'girona'] },
     { id: 'seriea', label: 'Serie A', queryTerms: ['serie a', 'inter', 'milan', 'juventus', 'napoli'] },
     { id: 'bundesliga', label: 'Bundesliga', queryTerms: ['bundesliga', 'bayern', 'dortmund'] },
     { id: 'ligue1', label: 'Ligue 1', queryTerms: ['ligue 1', 'psg', 'marseille', 'lyon'] },
-    { id: 'palop', label: 'Angola, PALOP & África', queryTerms: ['angola', 'palop', 'girabola', 'petro', '1º de agosto', 'caf', 'moçambique', 'cabo verde', 'africa'] },
+    {
+      id: 'palop',
+      label: 'África & PALOP (Angola, Moz, CV, STP, SA)',
+      queryTerms: [
+        'angola',
+        'palop',
+        'girabola',
+        'petro',
+        '1º de agosto',
+        '1.º de agosto',
+        'caf',
+        'moçambique',
+        'mocambique',
+        'mozambique',
+        'moçambola',
+        'mocambola',
+        'mambas',
+        'songo',
+        'cabo verde',
+        'cabo-verdiana',
+        'tubarões azuis',
+        'são tomé',
+        'sao tome',
+        'príncipe',
+        'áfrica do sul',
+        'africa do sul',
+        'south africa',
+        'kaizer chiefs',
+        'orlando pirates',
+        'sundowns',
+        'psl',
+        'betway premiership',
+        'bafana',
+        'afcon',
+        'africa',
+        'áfrica',
+      ],
+    },
     { id: 'mundial', label: 'Mundial & Seleções', queryTerms: ['world cup', 'mundial', 'fifa', 'seleção', 'euro', 'copa'] },
     { id: 'transfers', label: 'Transferências', queryTerms: ['transfer', 'transferência', 'contratação', 'mercado', 'signing', 'mercado de'] },
   ],
@@ -241,6 +278,7 @@ export interface NewsFeedResponse {
   totalCached: number;
   apiStatus: 'ok' | 'degraded';
   rateLimited?: boolean;
+  archiveFallbackUsed?: boolean;
 }
 
 export type NotificationTriggerKind = 'goals_results' | 'breaking_news' | 'match_start';

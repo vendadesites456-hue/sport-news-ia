@@ -23,6 +23,12 @@ import { Header, type AppTab } from './components/Header.tsx';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner.tsx';
 import { ProfileView, type ReadHistoryItem } from './components/ProfileView.tsx';
 import {
+  loadLanguagePreference,
+  resolveEffectiveLanguage,
+  saveLanguagePreference,
+  type LanguagePreference,
+} from './i18n/index.ts';
+import {
   MODALITIES,
   MODALITY_MAP,
   PRIORITY_COMPETITIONS,
@@ -35,9 +41,16 @@ import {
   type SortMode,
   type SupportedLanguage,
 } from './shared/types.ts';
-import { formatClockTimePt, formatRelativeTimePt } from './utils/formatters.ts';
+import { formatClockTime, formatRelativeTime } from './utils/formatters.ts';
 import { apiUrl } from './utils/apiClient.ts';
 import { UI_STRINGS } from './utils/i18n.ts';
+import {
+  getTranslationCacheKey,
+  loadCachedTranslations,
+  requestBatchTranslation,
+  saveCachedTranslations,
+  type TranslatedText,
+} from './utils/translationClient.ts';
 import {
   dispatchBrowserPush,
   loadAlertLogs,
@@ -55,7 +68,18 @@ import {
 const SAVED_STORAGE_KEY = 'sportsnewsia_saved_v2';
 const HISTORY_STORAGE_KEY = 'sportsnewsia_history_v2';
 const THEME_STORAGE_KEY = 'sportsnewsia_theme_v2';
-const LANG_STORAGE_KEY = 'sportsnewsia_ui_lang_v2';
+const FEED_CACHE_STORAGE_KEY = 'sportsnewsia_feed_cache_v1';
+
+function loadCachedArticles(): NewsArticle[] {
+  try {
+    const raw = localStorage.getItem(FEED_CACHE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as NewsArticle[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 interface ToastNotification {
   id: string;
@@ -64,17 +88,47 @@ interface ToastNotification {
 }
 
 export default function App() {
-  const [articles, setArticles] = useState<NewsArticle[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialCached = useMemo(() => loadCachedArticles(), []);
+  const [articles, setArticles] = useState<NewsArticle[]>(initialCached);
+  const [loading, setLoading] = useState(initialCached.length === 0);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rateLimited, setRateLimited] = useState(false);
+  const [serverArchiveFallback, setServerArchiveFallback] = useState(false);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string>(new Date().toISOString());
   const [adMobStatus, setAdMobStatus] = useState<AdMobConfigStatus | null>(null);
 
-  // Navigation & Filters
-  const [activeTab, setActiveTab] = useState<AppTab>('home');
-  const [homeModality, setHomeModality] = useState<'all' | ModalityId>('all');
+  // Navigation & Filters (supports ?modality=... for search-indexed deep links)
+  const initialModalityParam = useMemo(() => {
+    try {
+      const m = new URLSearchParams(window.location.search).get('modality');
+      if (m && m in MODALITY_MAP) return m as ModalityId;
+    } catch {
+      // Ignore
+    }
+    return null;
+  }, []);
+
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    if (
+      initialModalityParam === 'futebol' ||
+      initialModalityParam === 'basquetebol' ||
+      initialModalityParam === 'tenis' ||
+      initialModalityParam === 'andebol'
+    ) {
+      return initialModalityParam;
+    }
+    return 'home';
+  });
+  const [homeModality, setHomeModality] = useState<'all' | ModalityId>(() =>
+    initialModalityParam &&
+    initialModalityParam !== 'futebol' &&
+    initialModalityParam !== 'basquetebol' &&
+    initialModalityParam !== 'tenis' &&
+    initialModalityParam !== 'andebol'
+      ? initialModalityParam
+      : 'all'
+  );
   const [videoOnly, setVideoOnly] = useState(false);
   const [subCompetition, setSubCompetition] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -83,16 +137,37 @@ export default function App() {
   const [sortMode, setSortMode] = useState<SortMode>('recent');
   const [dateWindow, setDateWindow] = useState<'all' | '24h' | '7d'>('all');
 
-  // UI Language (PT default, switchable to EN, FR, ES)
-  const [uiLanguage, setUiLanguage] = useState<SupportedLanguage>(() => {
-    try {
-      const saved = localStorage.getItem(LANG_STORAGE_KEY);
-      if (saved === 'pt' || saved === 'en' || saved === 'fr' || saved === 'es') return saved;
-    } catch {
-      // Ignore storage error
-    }
-    return 'pt';
-  });
+  // UI Language preference ('auto' | 'pt' | 'en' | 'fr' | 'es')
+  const [langPref, setLangPref] = useState<LanguagePreference>(() => loadLanguagePreference());
+  const { language: uiLanguage, source: detectionSource } = useMemo(
+    () => resolveEffectiveLanguage(langPref),
+    [langPref]
+  );
+
+  const handleChangeLanguagePref = useCallback((nextPref: LanguagePreference) => {
+    setLangPref(nextPref);
+    saveLanguagePreference(nextPref);
+  }, []);
+
+  // Client translation state & per-article original view toggles
+  const [translations, setTranslations] = useState<Record<string, TranslatedText>>(() =>
+    loadCachedTranslations()
+  );
+  const [translatingKeys, setTranslatingKeys] = useState<Set<string>>(() => new Set());
+  const [showOriginalIds, setShowOriginalIds] = useState<Set<string>>(() => new Set());
+  const attemptedTranslationKeysRef = useRef<Set<string>>(new Set());
+
+  const toggleShowOriginal = useCallback((articleId: string) => {
+    setShowOriginalIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(articleId)) {
+        next.delete(articleId);
+      } else {
+        next.add(articleId);
+      }
+      return next;
+    });
+  }, []);
 
   // Stream status
   const [streamStatus, setStreamStatus] = useState<'connected' | 'reconnecting'>('reconnecting');
@@ -138,7 +213,13 @@ export default function App() {
   const [pushPrefs, setPushPrefs] = useState<PushPreferences>(() => loadPushPreferences());
   const [alertLogs, setAlertLogs] = useState<PushAlertLog[]>(() => loadAlertLogs());
   const [permissionStatus, setPermissionStatus] = useState<NotificationPermission | 'unsupported'>(
-    () => (typeof Notification === 'undefined' ? 'unsupported' : Notification.permission)
+    () => {
+      try {
+        return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+      } catch {
+        return 'unsupported';
+      }
+    }
   );
   const [toast, setToast] = useState<ToastNotification | null>(null);
 
@@ -164,10 +245,10 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Persist UI Language
+  // Sync html lang attribute dynamically
   useEffect(() => {
     try {
-      localStorage.setItem(LANG_STORAGE_KEY, uiLanguage);
+      document.documentElement.lang = uiLanguage;
     } catch {
       // Ignore
     }
@@ -198,8 +279,25 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  // Register Service Worker & fetch public /api/config (AdMob validation status)
+  // Register Service Worker, sync canonical URL, & fetch public /api/config (AdMob status)
   useEffect(() => {
+    try {
+      const canonicalHref = `${window.location.origin}${window.location.pathname}`;
+      let canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+      if (canonicalEl) {
+        canonicalEl.href = canonicalHref;
+      }
+      let ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+      if (!ogUrl) {
+        ogUrl = document.createElement('meta');
+        ogUrl.setAttribute('property', 'og:url');
+        document.head.appendChild(ogUrl);
+      }
+      ogUrl.content = canonicalHref;
+    } catch {
+      // Ignore DOM restrictions
+    }
+
     void registerNotificationWorker();
     void fetch(apiUrl('/api/config'))
       .then((res) => (res.ok ? res.json() : null))
@@ -266,9 +364,9 @@ export default function App() {
         playSubtleAlertTone();
       }
 
-      await dispatchBrowserPush(article, reason);
+      await dispatchBrowserPush(article, reason, uiLanguage);
     },
-    [showToast]
+    [showToast, uiLanguage]
   );
 
   // Determine effective modality requested
@@ -296,90 +394,122 @@ export default function App() {
         const endpoint = apiUrl(queryStr ? `/api/news?${queryStr}` : '/api/news');
 
         const res = await fetch(endpoint);
-        if (!res.ok) throw new Error('Não foi possível carregar as notícias desportivas.');
+        if (!res.ok) throw new Error(t.serverError);
         const data = (await res.json()) as NewsFeedResponse;
 
         setArticles((prev) => {
-          if (prev.length === 0) return data.articles;
-          const map = new Map(prev.map((a) => [a.id, a]));
-          for (const item of data.articles) {
-            map.set(item.id, item);
+          const merged = (() => {
+            if (prev.length === 0) return data.articles;
+            const map = new Map(prev.map((a) => [a.id, a]));
+            for (const item of data.articles) {
+              map.set(item.id, item);
+            }
+            return Array.from(map.values()).sort(
+              (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
+            );
+          })();
+          try {
+            localStorage.setItem(FEED_CACHE_STORAGE_KEY, JSON.stringify(merged.slice(0, 180)));
+          } catch {
+            // Ignore quota errors
           }
-          return Array.from(map.values()).sort(
-            (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
-          );
+          return merged;
         });
         setLastUpdatedAt(data.lastUpdatedAt);
         setRateLimited(Boolean(data.rateLimited));
+        setServerArchiveFallback(Boolean(data.archiveFallbackUsed));
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Erro ao comunicar com o servidor.');
+        setErrorMsg(err instanceof Error ? err.message : t.serverError);
       } finally {
         setLoading(false);
       }
     },
-    []
+    [t.serverError]
   );
 
   useEffect(() => {
     void fetchFeed(effectiveModality, debouncedSearch, videoOnly);
   }, [fetchFeed, effectiveModality, debouncedSearch, videoOnly]);
 
-  // Real-time SSE connection
+  // Real-time SSE connection + periodic polling fallback for restrictive networks
   useEffect(() => {
     let eventSource: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
-      eventSource = new EventSource(apiUrl('/api/stream'));
-
-      eventSource.addEventListener('connected', () => {
-        setStreamStatus('connected');
-      });
-
-      eventSource.addEventListener('news_update', (event) => {
-        try {
-          const payload = JSON.parse((event as MessageEvent).data) as {
-            articles: NewsArticle[];
-            timestamp: string;
-          };
-          if (!Array.isArray(payload.articles) || payload.articles.length === 0) return;
-
-          setLastUpdatedAt(payload.timestamp);
-          setArticles((prev) => {
-            const existingIds = new Set(prev.map((a) => a.id));
-            const fresh = payload.articles.filter((a) => !existingIds.has(a.id));
-            if (fresh.length === 0) return prev;
-            return [...fresh, ...prev].sort(
-              (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
-            );
-          });
-
-          for (const incoming of payload.articles) {
-            const matchedReason = matchArticleToPreferences(incoming, pushPrefsRef.current);
-            if (matchedReason) {
-              void triggerAlertForArticle(incoming, matchedReason);
-            }
-          }
-        } catch {
-          // Ignore malformed chunk
-        }
-      });
-
-      eventSource.onerror = () => {
+      if (typeof EventSource === 'undefined') {
         setStreamStatus('reconnecting');
-        eventSource?.close();
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(connect, 5000);
-      };
+        return;
+      }
+      try {
+        eventSource = new EventSource(apiUrl('/api/stream'));
+
+        eventSource.addEventListener('connected', () => {
+          setStreamStatus('connected');
+        });
+
+        eventSource.addEventListener('news_update', (event) => {
+          try {
+            const payload = JSON.parse((event as MessageEvent).data) as {
+              articles: NewsArticle[];
+              timestamp: string;
+            };
+            if (!Array.isArray(payload.articles) || payload.articles.length === 0) return;
+
+            setLastUpdatedAt(payload.timestamp);
+            setArticles((prev) => {
+              const existingIds = new Set(prev.map((a) => a.id));
+              const fresh = payload.articles.filter((a) => !existingIds.has(a.id));
+              if (fresh.length === 0) return prev;
+              const next = [...fresh, ...prev].sort(
+                (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
+              );
+              try {
+                localStorage.setItem(FEED_CACHE_STORAGE_KEY, JSON.stringify(next.slice(0, 180)));
+              } catch {
+                // Ignore
+              }
+              return next;
+            });
+
+            for (const incoming of payload.articles) {
+              const matchedReason = matchArticleToPreferences(
+                incoming,
+                pushPrefsRef.current,
+                uiLanguage
+              );
+              if (matchedReason) {
+                void triggerAlertForArticle(incoming, matchedReason);
+              }
+            }
+          } catch {
+            // Ignore malformed chunk
+          }
+        });
+
+        eventSource.onerror = () => {
+          setStreamStatus('reconnecting');
+          eventSource?.close();
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(connect, 8000);
+        };
+      } catch {
+        setStreamStatus('reconnecting');
+      }
     };
 
     connect();
 
+    const fallbackPollTimer = setInterval(() => {
+      void fetchFeed(effectiveModality, debouncedSearch, videoOnly);
+    }, 3 * 60 * 1000);
+
     return () => {
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(fallbackPollTimer);
       eventSource?.close();
     };
-  }, [triggerAlertForArticle]);
+  }, [triggerAlertForArticle, fetchFeed, effectiveModality, debouncedSearch, videoOnly]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
@@ -391,7 +521,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ modality: effectiveModality }),
       });
-      if (!res.ok) throw new Error('Falha ao atualizar o feed.');
+      if (!res.ok) throw new Error(t.refreshError);
       const data = (await res.json()) as NewsFeedResponse & {
         addedArticles?: NewsArticle[];
       };
@@ -410,14 +540,18 @@ export default function App() {
 
       if (Array.isArray(data.addedArticles)) {
         for (const incoming of data.addedArticles) {
-          const matchedReason = matchArticleToPreferences(incoming, pushPrefsRef.current);
+          const matchedReason = matchArticleToPreferences(
+            incoming,
+            pushPrefsRef.current,
+            uiLanguage
+          );
           if (matchedReason) {
             void triggerAlertForArticle(incoming, matchedReason);
           }
         }
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao atualizar notícias.');
+      setErrorMsg(err instanceof Error ? err.message : t.refreshError);
     } finally {
       setRefreshing(false);
     }
@@ -442,55 +576,69 @@ export default function App() {
 
   const savedIdSet = useMemo(() => new Set(savedArticles.map((a) => a.id)), [savedArticles]);
 
-  // Client-side filter + sort aligned with server filters
-  const filteredArticles = useMemo(() => {
-    let list = articles.filter((article) => {
-      if (effectiveModality !== 'all' && article.modality !== effectiveModality) {
-        return false;
-      }
-      if (videoOnly && !article.videoUrl) {
-        return false;
-      }
-      if (feedLanguageFilter !== 'all' && article.language !== feedLanguageFilter) {
-        return false;
-      }
-      if (dateWindow === '24h') {
-        if (Date.parse(article.pubDate) < Date.now() - 24 * 60 * 60 * 1000) return false;
-      } else if (dateWindow === '7d') {
-        if (Date.parse(article.pubDate) < Date.now() - 7 * 24 * 60 * 60 * 1000) return false;
-      }
-
-      // Priority sub-competition filter
-      if (
-        (activeTab === 'futebol' ||
-          activeTab === 'basquetebol' ||
-          activeTab === 'tenis' ||
-          activeTab === 'andebol') &&
-        subCompetition !== 'all'
-      ) {
-        const compOption = PRIORITY_COMPETITIONS[activeTab].find((c) => c.id === subCompetition);
-        if (compOption && compOption.queryTerms.length > 0) {
-          const hay =
-            `${article.title} ${article.description} ${article.competitionTag} ${article.keywords.join(' ')} ${article.country.join(' ')}`.toLowerCase();
-          const matched = compOption.queryTerms.some((term) => hay.includes(term));
-          if (!matched) return false;
+  // Client-side filter + sort aligned with server filters, with automatic older-archive fallback
+  const { filteredArticles, clientArchiveFallback } = useMemo(() => {
+    const filterList = (ignoreDateWindow: boolean) =>
+      articles.filter((article) => {
+        if (effectiveModality !== 'all' && article.modality !== effectiveModality) {
+          return false;
         }
-      }
+        if (videoOnly && !article.videoUrl) {
+          return false;
+        }
+        if (feedLanguageFilter !== 'all' && article.language !== feedLanguageFilter) {
+          return false;
+        }
+        if (!ignoreDateWindow) {
+          if (dateWindow === '24h') {
+            if (Date.parse(article.pubDate) < Date.now() - 24 * 60 * 60 * 1000) return false;
+          } else if (dateWindow === '7d') {
+            if (Date.parse(article.pubDate) < Date.now() - 7 * 24 * 60 * 60 * 1000) return false;
+          }
+        }
 
-      if (searchQuery.trim().length > 0) {
-        const q = searchQuery.trim().toLowerCase();
-        const match =
-          article.title.toLowerCase().includes(q) ||
-          article.description.toLowerCase().includes(q) ||
-          article.competitionTag.toLowerCase().includes(q) ||
-          article.sourceName.toLowerCase().includes(q) ||
-          article.country.some((c) => c.toLowerCase().includes(q)) ||
-          article.keywords.some((k) => k.toLowerCase().includes(q));
-        if (!match) return false;
-      }
+        // Priority sub-competition filter
+        if (
+          (activeTab === 'futebol' ||
+            activeTab === 'basquetebol' ||
+            activeTab === 'tenis' ||
+            activeTab === 'andebol') &&
+          subCompetition !== 'all'
+        ) {
+          const compOption = PRIORITY_COMPETITIONS[activeTab].find((c) => c.id === subCompetition);
+          if (compOption && compOption.queryTerms.length > 0) {
+            const hay =
+              `${article.title} ${article.description} ${article.competitionTag} ${article.keywords.join(' ')} ${article.country.join(' ')}`.toLowerCase();
+            const matched = compOption.queryTerms.some((term) => hay.includes(term));
+            if (!matched) return false;
+          }
+        }
 
-      return true;
-    });
+        if (searchQuery.trim().length > 0) {
+          const q = searchQuery.trim().toLowerCase();
+          const match =
+            article.title.toLowerCase().includes(q) ||
+            article.description.toLowerCase().includes(q) ||
+            article.competitionTag.toLowerCase().includes(q) ||
+            article.sourceName.toLowerCase().includes(q) ||
+            article.country.some((c) => c.toLowerCase().includes(q)) ||
+            article.keywords.some((k) => k.toLowerCase().includes(q));
+          if (!match) return false;
+        }
+
+        return true;
+      });
+
+    let usedFallback = false;
+    let list = filterList(false);
+
+    if (list.length === 0 && (dateWindow === '24h' || dateWindow === '7d')) {
+      const archived = filterList(true);
+      if (archived.length > 0) {
+        list = archived;
+        usedFallback = true;
+      }
+    }
 
     list = [...list];
     if (sortMode === 'relevance') {
@@ -502,7 +650,7 @@ export default function App() {
       list.sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate));
     }
 
-    return list;
+    return { filteredArticles: list, clientArchiveFallback: usedFallback };
   }, [
     articles,
     effectiveModality,
@@ -579,8 +727,12 @@ export default function App() {
     const pool = articles.length > 0 ? articles : savedArticles;
     if (pool.length === 0) return;
 
-    let candidate = pool.find((a) => Boolean(matchArticleToPreferences(a, pushPrefs)));
-    let reason = candidate ? matchArticleToPreferences(candidate, pushPrefs) || 'Personalizado' : '';
+    let candidate = pool.find((a) =>
+      Boolean(matchArticleToPreferences(a, pushPrefs, uiLanguage))
+    );
+    let reason = candidate
+      ? matchArticleToPreferences(candidate, pushPrefs, uiLanguage) || ''
+      : '';
 
     if (!candidate) {
       candidate = pool[0];
@@ -606,6 +758,117 @@ export default function App() {
   const secondaryArticles = filteredArticles.slice(1, 4);
   const wireArticles = filteredArticles.slice(4);
 
+  // Automatic non-blocking batch translation for visible cards + open modal when article.language !== uiLanguage
+  useEffect(() => {
+    if (activeTab === 'perfil') return;
+
+    const visibleCandidates: NewsArticle[] = [];
+    const seenIds = new Set<string>();
+    const addCandidate = (art: NewsArticle | null | undefined) => {
+      if (!art || seenIds.has(art.id)) return;
+      seenIds.add(art.id);
+      if (art.language !== uiLanguage) {
+        visibleCandidates.push(art);
+      }
+    };
+
+    if (activeArticle) addCandidate(activeArticle);
+    for (const art of filteredArticles.slice(0, 16)) addCandidate(art);
+    for (const vid of videoHighlights) addCandidate(vid);
+
+    const toTranslate = visibleCandidates.filter((art) => {
+      const key = getTranslationCacheKey(art.id, uiLanguage);
+      return !translations[key] && !attemptedTranslationKeysRef.current.has(key);
+    });
+
+    if (toTranslate.length === 0) return;
+
+    let cancelled = false;
+    const batches: NewsArticle[][] = [];
+    for (let i = 0; i < Math.min(toTranslate.length, 16); i += 8) {
+      batches.push(toTranslate.slice(i, i + 8));
+    }
+
+    const keysBeingFetched: string[] = [];
+    for (const batch of batches) {
+      for (const art of batch) {
+        const k = getTranslationCacheKey(art.id, uiLanguage);
+        attemptedTranslationKeysRef.current.add(k);
+        keysBeingFetched.push(k);
+      }
+    }
+
+    setTranslatingKeys((prev) => {
+      const next = new Set(prev);
+      for (const k of keysBeingFetched) next.add(k);
+      return next;
+    });
+
+    void (async () => {
+      try {
+        for (const batch of batches) {
+          if (cancelled) break;
+          const mapResult = await requestBatchTranslation(
+            uiLanguage,
+            batch.map((b) => ({
+              id: b.id,
+              title: b.title,
+              description: b.description,
+            }))
+          );
+
+          if (cancelled) break;
+          const entries = Object.entries(mapResult);
+          if (entries.length > 0) {
+            setTranslations((prev) => {
+              const updated = { ...prev };
+              for (const [id, text] of entries) {
+                updated[getTranslationCacheKey(id, uiLanguage)] = text;
+              }
+              saveCachedTranslations(updated);
+              return updated;
+            });
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setTranslatingKeys((prev) => {
+            const next = new Set(prev);
+            for (const k of keysBeingFetched) next.delete(k);
+            return next;
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filteredArticles, videoHighlights, activeArticle, uiLanguage, activeTab, translations]);
+
+  const getDisplayContent = useCallback(
+    (article: NewsArticle) => {
+      const key = getTranslationCacheKey(article.id, uiLanguage);
+      const translated = article.language !== uiLanguage ? translations[key] : undefined;
+      const isTranslated = Boolean(translated);
+      const showingOriginal = showOriginalIds.has(article.id);
+      const isTranslating =
+        article.language !== uiLanguage && !translated && translatingKeys.has(key);
+
+      return {
+        title: isTranslated && !showingOriginal ? translated!.title : article.title,
+        description:
+          isTranslated && !showingOriginal && translated!.summary
+            ? translated!.summary
+            : article.description,
+        isTranslated,
+        showingOriginal,
+        isTranslating,
+      };
+    },
+    [uiLanguage, translations, showOriginalIds, translatingKeys]
+  );
+
   const isPrioritySportTab =
     activeTab === 'futebol' ||
     activeTab === 'basquetebol' ||
@@ -628,7 +891,7 @@ export default function App() {
       {/* Utility Toolbar (Live status, Search, Filters, Languages, Refresh, Theme, Install) */}
       {activeTab !== 'perfil' && (
         <section
-          aria-label="Pesquisa e filtros desportivos"
+          aria-label={t.searchPlaceholder}
           className="border-b border-neutral-200 dark:border-neutral-800 bg-white/80 dark:bg-[#11161E]/85"
         >
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 space-y-2.5">
@@ -646,7 +909,7 @@ export default function App() {
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono-tabular">
-                  {t.updatedAt} {formatClockTimePt(lastUpdatedAt)}
+                  {t.updatedAt} {formatClockTime(lastUpdatedAt, uiLanguage)}
                 </span>
               </div>
 
@@ -679,7 +942,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Search, Sort, Date & Language Row */}
+            {/* Search, Sort, Date & Feed Source Language Row */}
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 min-w-[200px]">
                 <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -696,7 +959,7 @@ export default function App() {
               <div className="flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 text-neutral-400 hidden sm:block" />
                 <select
-                  aria-label="Filtrar por data"
+                  aria-label={t.filterDateAria}
                   value={dateWindow}
                   onChange={(e) => setDateWindow(e.target.value as 'all' | '24h' | '7d')}
                   className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200"
@@ -710,7 +973,7 @@ export default function App() {
               <div className="flex items-center gap-1.5">
                 <ArrowUpDown className="w-3.5 h-3.5 text-neutral-400 hidden sm:block" />
                 <select
-                  aria-label="Ordenar notícias"
+                  aria-label={t.sortNewsAria}
                   value={sortMode}
                   onChange={(e) => setSortMode(e.target.value as SortMode)}
                   className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200"
@@ -720,10 +983,10 @@ export default function App() {
                 </select>
               </div>
 
-              {/* Feed Language & UI Language */}
+              {/* Feed Origin Language Filter (does not alter active UI language) */}
               <div
                 role="group"
-                aria-label="Idioma das notícias"
+                aria-label={t.feedLanguageAria}
                 className="flex items-center p-0.5 bg-neutral-100 dark:bg-neutral-900 rounded-lg border border-neutral-200 dark:border-neutral-800"
               >
                 <button
@@ -735,16 +998,13 @@ export default function App() {
                       : 'text-neutral-600 dark:text-neutral-400'
                   }`}
                 >
-                  Todos
+                  {t.allSources}
                 </button>
                 {(['pt', 'en', 'fr', 'es'] as const).map((lang) => (
                   <button
                     key={lang}
                     type="button"
-                    onClick={() => {
-                      setFeedLanguageFilter(lang);
-                      setUiLanguage(lang);
-                    }}
+                    onClick={() => setFeedLanguageFilter(lang)}
                     className={`px-2 py-1 text-xs font-medium uppercase rounded-md transition-colors whitespace-nowrap ${
                       feedLanguageFilter === lang
                         ? 'bg-white dark:bg-neutral-800 text-neutral-950 dark:text-white shadow-xs'
@@ -763,7 +1023,7 @@ export default function App() {
       {/* Home 12-Modalities Filter Bar */}
       {activeTab === 'home' && (
         <section
-          aria-label="Modalidades desportivas"
+          aria-label={t.allModalities}
           className="border-b border-neutral-200 dark:border-neutral-800 bg-[#F7F8F6] dark:bg-[#0B0F14]"
         >
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center gap-1.5 overflow-x-auto">
@@ -820,7 +1080,7 @@ export default function App() {
       {/* Priority Sport Sub-Competitions Strip */}
       {isPrioritySportTab && (
         <section
-          aria-label="Competições da modalidade"
+          aria-label={t.modalitiesDirectory}
           className="border-b border-neutral-200 dark:border-neutral-800 bg-[#F7F8F6] dark:bg-[#0B0F14]"
         >
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center gap-1.5 overflow-x-auto">
@@ -837,7 +1097,7 @@ export default function App() {
                       : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-neutral-800/70'
                   }`}
                 >
-                  {comp.label}
+                  {t.subCompetitions[comp.id] || comp.label}
                 </button>
               );
             })}
@@ -850,7 +1110,9 @@ export default function App() {
         {activeTab === 'perfil' ? (
           <ProfileView
             language={uiLanguage}
-            onChangeLanguage={(lang) => setUiLanguage(lang)}
+            languagePref={langPref}
+            detectionSource={detectionSource}
+            onChangeLanguagePref={handleChangeLanguagePref}
             isDark={isDark}
             onToggleDark={() => setIsDark((d) => !d)}
             savedArticles={savedArticles}
@@ -890,7 +1152,7 @@ export default function App() {
                     </p>
                   </div>
                   <span className="text-xs font-mono-tabular text-neutral-500 dark:text-neutral-400">
-                    {filteredArticles.length} notícias disponíveis
+                    {filteredArticles.length} {t.availableNewsCount}
                   </span>
                 </div>
 
@@ -901,25 +1163,38 @@ export default function App() {
               </div>
             )}
 
+            {/* Archive Fallback Notice when showing older archived news */}
+            {(serverArchiveFallback || clientArchiveFallback) && !loading && (
+              <div className="p-3.5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-100/80 dark:bg-neutral-900/60 text-neutral-700 dark:text-neutral-300 text-xs flex items-center justify-between gap-4">
+                <span>{t.archiveFallbackNotice}</span>
+                {dateWindow !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setDateWindow('all')}
+                    className="font-semibold text-emerald-700 dark:text-emerald-400 underline whitespace-nowrap shrink-0"
+                  >
+                    {t.viewFullArchive}
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* API Error / Rate Limit Notice */}
             {(errorMsg || rateLimited) && (
               <div className="p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs flex items-center justify-between gap-4">
-                <span>
-                  {errorMsg ||
-                    'Limite temporário da NewsData.io atingido. Exibindo notícias em cache enquanto aguarda nova janela.'}
-                </span>
+                <span>{errorMsg || t.rateLimitErrorNotice}</span>
                 <button
                   type="button"
                   onClick={() => void fetchFeed(effectiveModality, debouncedSearch, videoOnly)}
                   className="font-semibold underline whitespace-nowrap shrink-0"
                 >
-                  Tentar novamente
+                  {t.retryBtn}
                 </button>
               </div>
             )}
 
             {loading ? (
-              <div className="space-y-8" aria-busy="true" aria-label="A carregar notícias">
+              <div className="space-y-8" aria-busy="true" aria-label={t.loadingAria}>
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
                   <div className="lg:col-span-7 aspect-video bg-neutral-200 dark:bg-neutral-800 rounded-xl" />
                   <div className="lg:col-span-5 flex flex-col justify-center space-y-4 py-4">
@@ -956,92 +1231,116 @@ export default function App() {
             ) : (
               <>
                 {/* Tier 1: Lead Headline */}
-                {leadArticle && (
-                  <article className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch pb-8 border-b border-neutral-200 dark:border-neutral-800">
-                    <div className="lg:col-span-7">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenArticle(leadArticle)}
-                        className="relative block w-full h-full min-h-[250px] lg:min-h-[380px] rounded-xl overflow-hidden bg-neutral-200 dark:bg-neutral-900 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
-                      >
-                        <ArticleImage
-                          src={leadArticle.imageUrl}
-                          fallbackSrc={leadArticle.fallbackImage}
-                          alt={leadArticle.title}
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                        />
-                        {leadArticle.videoUrl && (
-                          <span className="absolute bottom-4 left-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/75 text-white text-xs font-semibold">
-                            <Play className="w-3.5 h-3.5 fill-current" />
-                            Assistir vídeo
-                          </span>
-                        )}
-                      </button>
-                    </div>
-
-                    <div className="lg:col-span-5 flex flex-col justify-between py-1 space-y-5">
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400">
-                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                            {MODALITY_MAP[leadArticle.modality].label[uiLanguage]}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-medium text-neutral-800 dark:text-neutral-200">
-                            {leadArticle.competitionTag}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{leadArticle.sourceName}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono-tabular">
-                            {formatRelativeTimePt(leadArticle.pubDate)}
-                          </span>
+                {leadArticle &&
+                  (() => {
+                    const leadView = getDisplayContent(leadArticle);
+                    return (
+                      <article className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch pb-8 border-b border-neutral-200 dark:border-neutral-800">
+                        <div className="lg:col-span-7">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenArticle(leadArticle)}
+                            className="relative block w-full h-full min-h-[250px] lg:min-h-[380px] rounded-xl overflow-hidden bg-neutral-200 dark:bg-neutral-900 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                          >
+                            <ArticleImage
+                              src={leadArticle.imageUrl}
+                              fallbackSrc={leadArticle.fallbackImage}
+                              alt={leadView.title}
+                              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                            />
+                            {leadArticle.videoUrl && (
+                              <span className="absolute bottom-4 left-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/75 text-white text-xs font-semibold">
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                {t.watchVideo}
+                              </span>
+                            )}
+                          </button>
                         </div>
 
-                        <h1
-                          onClick={() => handleOpenArticle(leadArticle)}
-                          className="font-display text-2xl sm:text-3xl lg:text-[2.3rem] font-bold leading-[1.15] tracking-tight text-neutral-950 dark:text-neutral-50 cursor-pointer hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors text-balance"
-                        >
-                          {leadArticle.title}
-                        </h1>
+                        <div className="lg:col-span-5 flex flex-col justify-between py-1 space-y-5">
+                          <div className="space-y-4">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400">
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                {MODALITY_MAP[leadArticle.modality].label[uiLanguage]}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                                {leadArticle.competitionTag}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{leadArticle.sourceName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">
+                                {formatRelativeTime(leadArticle.pubDate, uiLanguage)}
+                              </span>
+                              {(leadView.isTranslating || leadView.isTranslated) && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  {leadView.isTranslating ? (
+                                    <span className="text-blue-700 dark:text-blue-400">
+                                      {t.translatingLabel}
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleShowOriginal(leadArticle.id)}
+                                      className="text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                                    >
+                                      {leadView.showingOriginal
+                                        ? t.viewTranslated
+                                        : `${t.translatedTag} · ${t.viewOriginal}`}
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
 
-                        <p className="text-sm sm:text-base leading-relaxed text-neutral-600 dark:text-neutral-300 line-clamp-4">
-                          {leadArticle.description}
-                        </p>
-                      </div>
+                            <h1
+                              onClick={() => handleOpenArticle(leadArticle)}
+                              className="font-display text-2xl sm:text-3xl lg:text-[2.3rem] font-bold leading-[1.15] tracking-tight text-neutral-950 dark:text-neutral-50 cursor-pointer hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors text-balance"
+                            >
+                              {leadView.title}
+                            </h1>
 
-                      <div className="flex flex-wrap items-center gap-2.5 pt-2">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenArticle(leadArticle)}
-                          className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                        >
-                          {t.readArticle}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleSave(leadArticle)}
-                          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                            savedIdSet.has(leadArticle.id)
-                              ? 'border-emerald-700 bg-emerald-700/10 text-emerald-800 dark:text-emerald-300'
-                              : 'border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300'
-                          }`}
-                        >
-                          <Bookmark className="w-3.5 h-3.5" />
-                          {savedIdSet.has(leadArticle.id) ? t.savedFavorite : t.saveFavorite}
-                        </button>
-                        <a
-                          href={`https://wa.me/?text=${encodeURIComponent(`${leadArticle.title}\n${leadArticle.link}`)}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          WhatsApp
-                        </a>
-                      </div>
-                    </div>
-                  </article>
-                )}
+                            <p className="text-sm sm:text-base leading-relaxed text-neutral-600 dark:text-neutral-300 line-clamp-4">
+                              {leadView.description}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2.5 pt-2">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenArticle(leadArticle)}
+                              className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                            >
+                              {t.readArticle}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSave(leadArticle)}
+                              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                                savedIdSet.has(leadArticle.id)
+                                  ? 'border-emerald-700 bg-emerald-700/10 text-emerald-800 dark:text-emerald-300'
+                                  : 'border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300'
+                              }`}
+                            >
+                              <Bookmark className="w-3.5 h-3.5" />
+                              {savedIdSet.has(leadArticle.id) ? t.savedFavorite : t.saveFavorite}
+                            </button>
+                            <a
+                              href={`https://wa.me/?text=${encodeURIComponent(`${leadView.title}\n${leadArticle.link}`)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              {t.shareWhatsApp}
+                            </a>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })()}
 
                 {/* Tier 2: Secondary Highlights */}
                 {secondaryArticles.length > 0 && (
@@ -1051,13 +1350,14 @@ export default function App() {
                         {t.leadStories}
                       </h2>
                       <span className="text-xs text-neutral-500 dark:text-neutral-400 font-mono-tabular">
-                        {filteredArticles.length} artigos
+                        {filteredArticles.length} {t.articlesCountLabel}
                       </span>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                       {secondaryArticles.map((article) => {
                         const isSaved = savedIdSet.has(article.id);
+                        const view = getDisplayContent(article);
                         return (
                           <article
                             key={article.id}
@@ -1071,13 +1371,13 @@ export default function App() {
                               <ArticleImage
                                 src={article.imageUrl}
                                 fallbackSrc={article.fallbackImage}
-                                alt={article.title}
+                                alt={view.title}
                                 className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                               />
                               {article.videoUrl && (
                                 <span className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/75 text-white text-[11px] font-semibold">
                                   <Play className="w-3 h-3 fill-current" />
-                                  Vídeo
+                                  {t.videoBadge}
                                 </span>
                               )}
                             </button>
@@ -1092,7 +1392,7 @@ export default function App() {
                                   <span>{article.competitionTag}</span>
                                   <span aria-hidden="true">·</span>
                                   <span className="font-mono-tabular">
-                                    {formatRelativeTimePt(article.pubDate)}
+                                    {formatRelativeTime(article.pubDate, uiLanguage)}
                                   </span>
                                 </div>
 
@@ -1100,23 +1400,38 @@ export default function App() {
                                   onClick={() => handleOpenArticle(article)}
                                   className="font-display text-lg font-bold leading-snug text-neutral-950 dark:text-neutral-50 cursor-pointer hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors line-clamp-2 text-balance"
                                 >
-                                  {article.title}
+                                  {view.title}
                                 </h3>
 
                                 <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400 line-clamp-2">
-                                  {article.description}
+                                  {view.description}
                                 </p>
                               </div>
 
                               <div className="pt-3 border-t border-neutral-100 dark:border-neutral-800/80 flex items-center justify-between gap-2 text-xs">
-                                <span className="text-neutral-500 dark:text-neutral-400 truncate">
-                                  {article.sourceName}
-                                </span>
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="text-neutral-500 dark:text-neutral-400 truncate">
+                                    {article.sourceName}
+                                  </span>
+                                  {view.isTranslating ? (
+                                    <span className="text-[11px] text-blue-700 dark:text-blue-400 shrink-0">
+                                      {t.translatingLabel}
+                                    </span>
+                                  ) : view.isTranslated ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleShowOriginal(article.id)}
+                                      className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+                                    >
+                                      {view.showingOriginal ? t.viewTranslated : t.viewOriginal}
+                                    </button>
+                                  ) : null}
+                                </div>
                                 <button
                                   type="button"
                                   onClick={() => handleToggleSave(article)}
-                                  aria-label={isSaved ? 'Remover favorito' : 'Guardar favorito'}
-                                  className={`p-1.5 rounded-md transition-colors ${
+                                  aria-label={isSaved ? t.removeFavoriteAria : t.saveFavorite}
+                                  className={`p-1.5 rounded-md transition-colors shrink-0 ${
                                     isSaved
                                       ? 'text-emerald-700 bg-emerald-700/10'
                                       : 'text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
@@ -1151,55 +1466,58 @@ export default function App() {
                         onClick={() => setVideoOnly(true)}
                         className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
                       >
-                        Ver todos os vídeos
+                        {t.seeAllVideos}
                       </button>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                      {videoHighlights.map((vid) => (
-                        <button
-                          key={`vid-${vid.id}`}
-                          type="button"
-                          onClick={() => handleOpenArticle(vid)}
-                          className="text-left group space-y-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-lg"
-                        >
-                          <div className="relative aspect-video w-full rounded-lg overflow-hidden bg-neutral-900">
-                            <ArticleImage
-                              src={vid.imageUrl}
-                              fallbackSrc={vid.fallbackImage}
-                              alt={vid.title}
-                              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                            />
-                            <span className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent" />
-                            <span className="absolute bottom-2.5 left-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-700 text-white text-[11px] font-semibold">
-                              <Play className="w-3 h-3 fill-current" />
-                              Reproduzir
-                            </span>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                              <span className="font-semibold text-neutral-800 dark:text-neutral-200">
-                                {MODALITY_MAP[vid.modality].label[uiLanguage]}
-                              </span>
-                              {' · '}
-                              <span>{vid.sourceName}</span>
-                              {' · '}
-                              <span className="font-mono-tabular">
-                                {formatRelativeTimePt(vid.pubDate)}
+                      {videoHighlights.map((vid) => {
+                        const vidView = getDisplayContent(vid);
+                        return (
+                          <button
+                            key={`vid-${vid.id}`}
+                            type="button"
+                            onClick={() => handleOpenArticle(vid)}
+                            className="text-left group space-y-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-lg"
+                          >
+                            <div className="relative aspect-video w-full rounded-lg overflow-hidden bg-neutral-900">
+                              <ArticleImage
+                                src={vid.imageUrl}
+                                fallbackSrc={vid.fallbackImage}
+                                alt={vidView.title}
+                                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                              />
+                              <span className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent" />
+                              <span className="absolute bottom-2.5 left-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-700 text-white text-[11px] font-semibold">
+                                <Play className="w-3 h-3 fill-current" />
+                                {t.playVideo}
                               </span>
                             </div>
-                            <h3 className="font-display text-sm font-bold leading-snug text-neutral-950 dark:text-white group-hover:text-emerald-700 dark:group-hover:text-emerald-400 line-clamp-2">
-                              {vid.title}
-                            </h3>
-                          </div>
-                        </button>
-                      ))}
+                            <div className="space-y-1">
+                              <div className="text-xs text-neutral-500 dark:text-neutral-400">
+                                <span className="font-semibold text-neutral-800 dark:text-neutral-200">
+                                  {MODALITY_MAP[vid.modality].label[uiLanguage]}
+                                </span>
+                                {' · '}
+                                <span>{vid.sourceName}</span>
+                                {' · '}
+                                <span className="font-mono-tabular">
+                                  {formatRelativeTime(vid.pubDate, uiLanguage)}
+                                </span>
+                              </div>
+                              <h3 className="font-display text-sm font-bold leading-snug text-neutral-950 dark:text-white group-hover:text-emerald-700 dark:group-hover:text-emerald-400 line-clamp-2">
+                                {vidView.title}
+                              </h3>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </section>
                 )}
 
                 {/* Policy-Compliant AdMob Banner Slot (Only renders when valid AdMob IDs exist) */}
-                <AdMobBannerSlot status={adMobStatus} placement="feed-mid" />
+                <AdMobBannerSlot status={adMobStatus} placement="feed-mid" language={uiLanguage} />
 
                 {/* Tier 3: Chronological Wire + 12 Modalities Sidebar */}
                 <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 pt-2">
@@ -1215,12 +1533,13 @@ export default function App() {
 
                     {wireArticles.length === 0 ? (
                       <p className="py-6 text-sm text-neutral-500 dark:text-neutral-400">
-                        Todas as notícias deste filtro estão em destaque acima.
+                        {t.allShownAbove}
                       </p>
                     ) : (
                       <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
                         {wireArticles.map((article) => {
                           const isSaved = savedIdSet.has(article.id);
+                          const view = getDisplayContent(article);
                           return (
                             <article
                               key={article.id}
@@ -1234,13 +1553,13 @@ export default function App() {
                                 <ArticleImage
                                   src={article.imageUrl}
                                   fallbackSrc={article.fallbackImage}
-                                  alt={article.title}
+                                  alt={view.title}
                                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                                 />
                                 {article.videoUrl && (
                                   <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold">
                                     <Play className="w-2.5 h-2.5 fill-current" />
-                                    Vídeo
+                                    {t.videoBadge}
                                   </span>
                                 )}
                               </button>
@@ -1256,7 +1575,8 @@ export default function App() {
                                   <span>{article.sourceName}</span>
                                   <span aria-hidden="true">·</span>
                                   <span className="font-mono-tabular">
-                                    {formatClockTimePt(article.pubDate)} ({formatRelativeTimePt(article.pubDate)})
+                                    {formatClockTime(article.pubDate, uiLanguage)} (
+                                    {formatRelativeTime(article.pubDate, uiLanguage)})
                                   </span>
                                 </div>
 
@@ -1264,11 +1584,11 @@ export default function App() {
                                   onClick={() => handleOpenArticle(article)}
                                   className="font-display text-lg font-bold leading-snug text-neutral-950 dark:text-neutral-50 cursor-pointer hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors text-balance"
                                 >
-                                  {article.title}
+                                  {view.title}
                                 </h3>
 
                                 <p className="text-xs sm:text-sm leading-relaxed text-neutral-600 dark:text-neutral-400 line-clamp-2">
-                                  {article.description}
+                                  {view.description}
                                 </p>
 
                                 <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
@@ -1298,6 +1618,21 @@ export default function App() {
                                   >
                                     {article.sourceName}
                                   </a>
+                                  {view.isTranslating ? (
+                                    <span className="text-[11px] text-blue-700 dark:text-blue-400">
+                                      {t.translatingLabel}
+                                    </span>
+                                  ) : view.isTranslated ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleShowOriginal(article.id)}
+                                      className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                                    >
+                                      {view.showingOriginal
+                                        ? t.viewTranslated
+                                        : `${t.translatedTag} · ${t.viewOriginal}`}
+                                    </button>
+                                  ) : null}
                                 </div>
                               </div>
                             </article>
@@ -1315,7 +1650,7 @@ export default function App() {
                           {t.modalitiesDirectory}
                         </h2>
                         <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                          Cobertura internacional em 12 modalidades e alertas push
+                          {t.modalitiesDirectorySub}
                         </p>
                       </div>
 
@@ -1369,7 +1704,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => handleToggleModalityPush(mod.id)}
-                                aria-label={`Alternar notificações para ${mod.label[uiLanguage]}`}
+                                aria-label={`${t.toggleAlertsFor} ${mod.label[uiLanguage]}`}
                                 className={`p-2 rounded-lg border transition-colors shrink-0 ${
                                   pushActive
                                     ? 'border-emerald-700/30 bg-emerald-700/10 text-emerald-700 dark:text-emerald-400'
@@ -1393,7 +1728,7 @@ export default function App() {
                           onClick={() => handleSelectTab('perfil')}
                           className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-700 rounded-lg transition-colors"
                         >
-                          Gerir Notificações &amp; Favoritos
+                          {t.manageNotificationsBtn}
                         </button>
                       </div>
                     </div>
@@ -1409,11 +1744,16 @@ export default function App() {
       <footer className="border-t border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#11161E]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-neutral-500 dark:text-neutral-400">
           <div className="flex items-center gap-3">
+            <img
+              src="/assets/aistudio/image_251fe1e5__1__a87ad51c.jpg"
+              alt="ArenaPress"
+              className="w-7 h-7 rounded-md object-cover bg-white border border-neutral-200 dark:border-neutral-700 shrink-0"
+            />
             <span className="font-display font-bold text-neutral-900 dark:text-neutral-100">
-              Sports News IA
+              ArenaPress
             </span>
             <span aria-hidden="true">·</span>
-            <span>Plataforma internacional de notícias desportivas em tempo real</span>
+            <span>{t.footerTagline}</span>
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -1448,60 +1788,80 @@ export default function App() {
       <OfflineIndicator language={uiLanguage} />
 
       {/* Article Reader Modal */}
-      <ArticleModal
-        article={activeArticle}
-        language={uiLanguage}
-        isSaved={activeArticle ? savedIdSet.has(activeArticle.id) : false}
-        hasKeywordAlert={
-          activeArticle
-            ? pushPrefs.customKeywords.some(
-                (k) => k.toLowerCase() === activeArticle.competitionTag.toLowerCase()
-              )
-            : false
-        }
-        onClose={() => setActiveArticle(null)}
-        onToggleSave={handleToggleSave}
-        onAddKeywordAlert={handleAddKeywordAlert}
-      />
+      {(() => {
+        const modalView = activeArticle ? getDisplayContent(activeArticle) : null;
+        return (
+          <ArticleModal
+            article={activeArticle}
+            language={uiLanguage}
+            isSaved={activeArticle ? savedIdSet.has(activeArticle.id) : false}
+            hasKeywordAlert={
+              activeArticle
+                ? pushPrefs.customKeywords.some(
+                    (k) => k.toLowerCase() === activeArticle.competitionTag.toLowerCase()
+                  )
+                : false
+            }
+            translatedTitle={
+              modalView && modalView.isTranslated ? modalView.title : undefined
+            }
+            translatedDescription={
+              modalView && modalView.isTranslated ? modalView.description : undefined
+            }
+            isTranslating={modalView ? modalView.isTranslating : false}
+            showingOriginal={modalView ? modalView.showingOriginal : false}
+            onToggleOriginal={
+              activeArticle ? () => toggleShowOriginal(activeArticle.id) : undefined
+            }
+            onClose={() => setActiveArticle(null)}
+            onToggleSave={handleToggleSave}
+            onAddKeywordAlert={handleAddKeywordAlert}
+          />
+        );
+      })()}
 
       {/* Non-blocking Real-Time Push Toast */}
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-16 md:bottom-4 right-4 z-50 w-[calc(100%-2rem)] max-w-sm rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#131922] shadow-xl p-4 flex items-start gap-3"
-        >
-          <Bell className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
-          <div className="flex-1 min-w-0 space-y-1">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-emerald-700 dark:text-emerald-400 truncate">
-                {toast.reason}
-              </span>
-              <button
-                type="button"
-                onClick={() => setToast(null)}
-                aria-label="Fechar aviso"
-                className="text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                handleOpenArticle(toast.article);
-                setToast(null);
-              }}
-              className="text-left text-xs font-semibold text-neutral-900 dark:text-neutral-100 hover:text-emerald-700 line-clamp-2"
+      {toast &&
+        (() => {
+          const toastView = getDisplayContent(toast.article);
+          return (
+            <div
+              role="status"
+              aria-live="polite"
+              className="fixed bottom-16 md:bottom-4 right-4 z-50 w-[calc(100%-2rem)] max-w-sm rounded-xl border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#131922] shadow-xl p-4 flex items-start gap-3"
             >
-              {toast.article.title}
-            </button>
-            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-              {MODALITY_MAP[toast.article.modality].label[uiLanguage]} · {toast.article.sourceName}
-            </p>
-          </div>
-        </div>
-      )}
+              <Bell className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                    {toast.reason}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setToast(null)}
+                    aria-label={t.closeToastAria}
+                    className="text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleOpenArticle(toast.article);
+                    setToast(null);
+                  }}
+                  className="text-left text-xs font-semibold text-neutral-900 dark:text-neutral-100 hover:text-emerald-700 line-clamp-2"
+                >
+                  {toastView.title}
+                </button>
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  {MODALITY_MAP[toast.article.modality].label[uiLanguage]} · {toast.article.sourceName}
+                </p>
+              </div>
+            </div>
+          );
+        })()}
     </div>
   );
 }

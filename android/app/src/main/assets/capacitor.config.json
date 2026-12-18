@@ -1,6 +1,6 @@
 {
 	"appId": "com.sportsnewsia.app",
-	"appName": "Sports News IA",
+	"appName": "ArenaPress",
 	"webDir": "dist",
 	"server": {
 		"androidScheme": "https",

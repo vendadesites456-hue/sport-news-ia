@@ -31,7 +31,7 @@ export function Header({
   return (
     <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] border-b border-neutral-200 dark:border-neutral-800 bg-[#F7F8F6]/95 dark:bg-[#0B0F14]/95 backdrop-blur-sm">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-8">
-        {/* Zone 1: Single-element brand wordmark */}
+        {/* Zone 1: Brand logo + wordmark */}
         <a
           href="#top"
           onClick={(e) => {
@@ -39,14 +39,19 @@ export function Header({
             onSelectTab('home');
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
-          className="font-display text-lg sm:text-xl font-bold tracking-tight text-neutral-950 dark:text-neutral-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-sm"
+          className="inline-flex items-center gap-2.5 font-display text-lg sm:text-xl font-bold tracking-tight text-neutral-950 dark:text-neutral-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-md"
         >
-          Sports News IA
+          <img
+            src="/assets/aistudio/image_251fe1e5__1__a87ad51c.jpg"
+            alt="ArenaPress"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg object-cover bg-white border border-neutral-200 dark:border-neutral-700 shrink-0"
+          />
+          <span>ArenaPress</span>
         </a>
 
         {/* Zone 2: 5 concise single-line nav links on desktop */}
         <nav
-          aria-label="Navegação principal"
+          aria-label={t.mainNavAria}
           className="hidden md:flex items-center gap-6 text-sm font-medium"
         >
           {desktopLinks.map((item) => {

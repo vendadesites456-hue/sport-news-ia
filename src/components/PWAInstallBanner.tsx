@@ -56,27 +56,28 @@ export function PWAInstallButton({ language, compact = false }: PWAInstallButton
             >
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-base font-bold text-neutral-950 dark:text-white">
-                  Instalar Sports News IA no iOS
+                  {t.iosInstallTitle}
                 </h3>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
+                  aria-label={t.closeModalAria}
                   className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-white"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
               <ol className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300 space-y-2 list-decimal pl-4">
-                <li>Toque no botão <strong>Partilhar</strong> na barra inferior do Safari.</li>
-                <li>Desça a lista e toque em <strong>Adicionar ao ecrã principal</strong>.</li>
-                <li>Confirme o nome <strong>SportsNewsIA</strong> e toque em Adicionar.</li>
+                <li>{t.iosStep1}</li>
+                <li>{t.iosStep2}</li>
+                <li>{t.iosStep3}</li>
               </ol>
               <button
                 type="button"
                 onClick={() => setShowIOSGuide(false)}
                 className="w-full py-2 text-xs font-semibold rounded-lg bg-emerald-700 text-white hover:bg-emerald-800"
               >
-                Entendido
+                {t.gotIt}
               </button>
             </div>
           </div>

@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { MODALITY_MAP, type NewsArticle, type SupportedLanguage } from '../shared/types.ts';
-import { formatFullDatePt } from '../utils/formatters.ts';
+import { formatFullDate } from '../utils/formatters.ts';
 import { UI_STRINGS } from '../utils/i18n.ts';
 import { ArticleImage } from './ArticleImage.tsx';
 
@@ -19,6 +19,11 @@ interface ArticleModalProps {
   language: SupportedLanguage;
   isSaved: boolean;
   hasKeywordAlert: boolean;
+  translatedTitle?: string;
+  translatedDescription?: string;
+  isTranslating?: boolean;
+  showingOriginal?: boolean;
+  onToggleOriginal?: () => void;
   onClose: () => void;
   onToggleSave: (article: NewsArticle) => void;
   onAddKeywordAlert: (keyword: string) => void;
@@ -46,6 +51,11 @@ export function ArticleModal({
   language,
   isSaved,
   hasKeywordAlert,
+  translatedTitle,
+  translatedDescription,
+  isTranslating = false,
+  showingOriginal = false,
+  onToggleOriginal,
   onClose,
   onToggleSave,
   onAddKeywordAlert,
@@ -70,12 +80,20 @@ export function ArticleModal({
 
   if (!article) return null;
 
+  const hasTranslation = Boolean(translatedTitle);
+  const displayTitle =
+    hasTranslation && !showingOriginal ? translatedTitle! : article.title;
+  const displayDescription =
+    hasTranslation && !showingOriginal && translatedDescription
+      ? translatedDescription
+      : article.description;
+
   const modalityMeta = MODALITY_MAP[article.modality];
   const youtubeEmbed = article.videoUrl
     ? getYouTubeEmbedUrl(article.videoUrl)
     : getYouTubeEmbedUrl(article.link);
 
-  const shareText = `${article.title} — via Sports News IA`;
+  const shareText = `${displayTitle} — ArenaPress`;
   const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(`${shareText}\n${article.link}`)}`;
   const xShareUrl = `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}&url=${encodeURIComponent(article.link)}`;
 
@@ -83,8 +101,8 @@ export function ArticleModal({
     if (navigator.share) {
       try {
         await navigator.share({
-          title: article.title,
-          text: article.description,
+          title: displayTitle,
+          text: displayDescription,
           url: article.link,
         });
         return;
@@ -133,7 +151,7 @@ export function ArticleModal({
             {article.videoUrl && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="font-semibold text-blue-700 dark:text-blue-400">Vídeo</span>
+                <span className="font-semibold text-blue-700 dark:text-blue-400">{t.videoBadge}</span>
               </>
             )}
             <span aria-hidden="true">·</span>
@@ -142,7 +160,7 @@ export function ArticleModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fechar leitura"
+            aria-label={t.closeModalAria}
             className="p-2 text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
           >
             <X className="w-4 h-4" />
@@ -153,7 +171,7 @@ export function ArticleModal({
           {youtubeEmbed ? (
             <iframe
               src={youtubeEmbed}
-              title={article.title}
+              title={displayTitle}
               className="w-full h-full border-0"
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
               allowFullScreen
@@ -173,7 +191,7 @@ export function ArticleModal({
             <ArticleImage
               src={article.imageUrl}
               fallbackSrc={article.fallbackImage}
-              alt={article.title}
+              alt={displayTitle}
               className="w-full h-full object-cover"
             />
           )}
@@ -184,11 +202,31 @@ export function ArticleModal({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400 font-mono-tabular">
               <span>{article.sourceName}</span>
               <span aria-hidden="true">·</span>
-              <span>{formatFullDatePt(article.pubDate)}</span>
+              <span>{formatFullDate(article.pubDate, language)}</span>
               {article.country.length > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="capitalize">{article.country[0]}</span>
+                </>
+              )}
+              {(isTranslating || hasTranslation) && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  {isTranslating && !hasTranslation ? (
+                    <span className="font-sans text-blue-700 dark:text-blue-400">
+                      {t.translatingLabel}
+                    </span>
+                  ) : onToggleOriginal ? (
+                    <button
+                      type="button"
+                      onClick={onToggleOriginal}
+                      className="font-sans text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                    >
+                      {showingOriginal
+                        ? t.viewTranslated
+                        : `${t.translatedTag} · ${t.viewOriginal}`}
+                    </button>
+                  ) : null}
                 </>
               )}
             </div>
@@ -197,12 +235,12 @@ export function ArticleModal({
               id="article-modal-title"
               className="font-display text-2xl sm:text-3xl font-bold leading-tight text-neutral-950 dark:text-neutral-50 text-balance"
             >
-              {article.title}
+              {displayTitle}
             </h2>
           </div>
 
           <p className="text-base leading-relaxed text-neutral-700 dark:text-neutral-300">
-            {article.description}
+            {displayDescription}
           </p>
 
           {/* Actions & Social Share */}
@@ -233,8 +271,8 @@ export function ArticleModal({
               >
                 <BellPlus className="w-3.5 h-3.5" />
                 {hasKeywordAlert
-                  ? `Alerta ativo: ${article.competitionTag}`
-                  : `Seguir ${article.competitionTag}`}
+                  ? `${t.activeAlertCompetition}: ${article.competitionTag}`
+                  : `${t.followCompetition} ${article.competitionTag}`}
               </button>
 
               <a
