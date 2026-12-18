@@ -1,4 +1,5 @@
 import type { SupportedLanguage } from '../shared/types.ts';
+import { safeScrollToTop } from '../utils/browserCompat.ts';
 import { UI_STRINGS } from '../utils/i18n.ts';
 
 export type AppTab = 'home' | 'futebol' | 'basquetebol' | 'tenis' | 'andebol' | 'perfil';
@@ -37,7 +38,7 @@ export function Header({
           onClick={(e) => {
             e.preventDefault();
             onSelectTab('home');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+            safeScrollToTop();
           }}
           className="inline-flex items-center gap-2.5 font-display text-lg sm:text-xl font-bold tracking-tight text-neutral-950 dark:text-neutral-50 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-md"
         >

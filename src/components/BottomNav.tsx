@@ -1,5 +1,6 @@
 import { CircleDot, Disc, Dribbble, Home, Trophy, User } from 'lucide-react';
 import type { SupportedLanguage } from '../shared/types.ts';
+import { safeScrollToTop } from '../utils/browserCompat.ts';
 import { UI_STRINGS } from '../utils/i18n.ts';
 import type { AppTab } from './Header.tsx';
 
@@ -36,7 +37,7 @@ export function BottomNav({ activeTab, onSelectTab, language }: BottomNavProps) 
               type="button"
               onClick={() => {
                 onSelectTab(item.id);
-                window.scrollTo({ top: 0, behavior: 'smooth' });
+                safeScrollToTop();
               }}
               aria-current={isActive ? 'page' : undefined}
               className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 ${

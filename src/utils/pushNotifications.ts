@@ -7,6 +7,7 @@ import {
   type PushPreferences,
   type SupportedLanguage,
 } from '../shared/types.ts';
+import { browserFeatures, safeStorage } from './browserCompat.ts';
 
 const PREFS_STORAGE_KEY = 'sportsnewsia_push_prefs_v2';
 const ALERTS_STORAGE_KEY = 'sportsnewsia_push_logs_v2';
@@ -14,10 +15,10 @@ const SEEN_ALERT_IDS_KEY = 'sportsnewsia_seen_alert_ids_v2';
 
 export function loadPushPreferences(): PushPreferences {
   try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    const raw = safeStorage.getItem(PREFS_STORAGE_KEY);
     let granted = false;
     try {
-      granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+      granted = browserFeatures.hasNotifications() && Notification.permission === 'granted';
     } catch {
       granted = false;
     }
@@ -35,7 +36,7 @@ export function loadPushPreferences(): PushPreferences {
 
 export function savePushPreferences(prefs: PushPreferences): void {
   try {
-    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    safeStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // Ignore storage quota errors
   }
@@ -43,7 +44,7 @@ export function savePushPreferences(prefs: PushPreferences): void {
 
 export function loadAlertLogs(): PushAlertLog[] {
   try {
-    const raw = localStorage.getItem(ALERTS_STORAGE_KEY);
+    const raw = safeStorage.getItem(ALERTS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as PushAlertLog[]) : [];
@@ -54,7 +55,7 @@ export function loadAlertLogs(): PushAlertLog[] {
 
 export function saveAlertLogs(logs: PushAlertLog[]): void {
   try {
-    localStorage.setItem(ALERTS_STORAGE_KEY, JSON.stringify(logs.slice(0, 60)));
+    safeStorage.setItem(ALERTS_STORAGE_KEY, JSON.stringify(logs.slice(0, 60)));
   } catch {
     // Ignore storage quota errors
   }
@@ -62,7 +63,7 @@ export function saveAlertLogs(logs: PushAlertLog[]): void {
 
 export function loadSeenAlertIds(): Set<string> {
   try {
-    const raw = localStorage.getItem(SEEN_ALERT_IDS_KEY);
+    const raw = safeStorage.getItem(SEEN_ALERT_IDS_KEY);
     if (!raw) return new Set();
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? new Set(parsed as string[]) : new Set();
@@ -74,38 +75,60 @@ export function loadSeenAlertIds(): Set<string> {
 export function saveSeenAlertIds(ids: Set<string>): void {
   try {
     const arr = Array.from(ids).slice(-350);
-    localStorage.setItem(SEEN_ALERT_IDS_KEY, JSON.stringify(arr));
+    safeStorage.setItem(SEEN_ALERT_IDS_KEY, JSON.stringify(arr));
   } catch {
     // Ignore storage quota errors
   }
 }
 
 export async function registerNotificationWorker(): Promise<ServiceWorkerRegistration | null> {
-  if (
-    typeof navigator === 'undefined' ||
-    !('serviceWorker' in navigator) ||
-    window.location.protocol === 'capacitor:'
-  ) {
+  if (!browserFeatures.hasServiceWorker()) {
     return null;
   }
   try {
-    return await navigator.serviceWorker.register('/sw.js');
+    return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
   } catch {
     return null;
   }
 }
 
 export async function requestBrowserPushPermission(): Promise<NotificationPermission | 'unsupported'> {
-  if (typeof Notification === 'undefined') {
+  if (!browserFeatures.hasNotifications()) {
     return 'unsupported';
   }
-  if (Notification.permission === 'granted') {
-    return 'granted';
-  }
   try {
-    return await Notification.requestPermission();
+    if (Notification.permission === 'granted') {
+      return 'granted';
+    }
+    if (typeof Notification.requestPermission !== 'function') {
+      return Notification.permission;
+    }
+
+    // Supports both Promise-based modern browsers and callback-based legacy Safari
+    return await new Promise<NotificationPermission>((resolve) => {
+      let settled = false;
+      const done = (result: NotificationPermission) => {
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      };
+
+      try {
+        const maybePromise = Notification.requestPermission((legacyPerm) => {
+          done(legacyPerm);
+        });
+        if (maybePromise && typeof (maybePromise as Promise<NotificationPermission>).then === 'function') {
+          (maybePromise as Promise<NotificationPermission>)
+            .then((perm) => done(perm))
+            .catch(() => done(Notification.permission));
+        }
+      } catch {
+        done(Notification.permission);
+      }
+    });
   } catch {
-    return Notification.permission;
+    return 'default';
   }
 }
 
@@ -191,7 +214,7 @@ export async function dispatchBrowserPush(
   reason: string,
   lang: SupportedLanguage = 'pt'
 ): Promise<boolean> {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+  if (!browserFeatures.hasNotifications() || Notification.permission !== 'granted') {
     return false;
   }
 
@@ -199,30 +222,44 @@ export async function dispatchBrowserPush(
   const title = `[${modalityLabel}] ${article.title}`;
   const body = `${article.sourceName} · ${reason}`;
 
-  try {
-    if ('serviceWorker' in navigator) {
+  if (browserFeatures.hasServiceWorker()) {
+    try {
       const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      if (reg && reg.showNotification) {
+      if (reg && typeof reg.showNotification === 'function') {
         await reg.showNotification(title, {
           body,
           icon: '/pwa-192x192.png',
           badge: '/pwa-192x192.png',
-          tag: `sportsnewsia-${article.id}`,
+          tag: `arenapress-${article.id}`,
           data: { url: article.link },
         });
         return true;
       }
+    } catch {
+      // Fallback to standard Notification API below (e.g. Firefox private mode or restricted SW context)
     }
+  }
 
+  try {
     const notif = new Notification(title, {
       body,
       icon: '/pwa-192x192.png',
-      tag: `sportsnewsia-${article.id}`,
+      tag: `arenapress-${article.id}`,
     });
     notif.onclick = () => {
-      window.focus();
-      window.open(article.link, '_blank', 'noopener,noreferrer');
-      notif.close();
+      try {
+        window.focus();
+        const a = document.createElement('a');
+        a.href = article.link;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        notif.close();
+      } catch {
+        // Ignore navigation errors
+      }
     };
     return true;
   } catch {
@@ -230,13 +267,24 @@ export async function dispatchBrowserPush(
   }
 }
 
+let sharedAudioContext: AudioContext | null = null;
+
 export function playSubtleAlertTone(): void {
   try {
+    if (typeof window === 'undefined') return;
     const AudioCtx =
       window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+
+    if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
+      sharedAudioContext = new AudioCtx();
+    }
+    const ctx = sharedAudioContext;
+    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+      void ctx.resume().catch(() => undefined);
+    }
+
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
@@ -249,6 +297,6 @@ export function playSubtleAlertTone(): void {
     osc.start();
     osc.stop(ctx.currentTime + 0.18);
   } catch {
-    // Ignore audio restriction errors
+    // Ignore autoplay/audio restriction errors across Safari/Chrome/Firefox
   }
 }

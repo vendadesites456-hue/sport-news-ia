@@ -1,4 +1,5 @@
 import type { SupportedLanguage } from '../shared/types.ts';
+import { safeStorage } from '../utils/browserCompat.ts';
 
 export type LanguagePreference = 'auto' | SupportedLanguage;
 
@@ -177,34 +178,26 @@ export function detectDeviceLanguage(): {
 }
 
 export function loadLanguagePreference(): LanguagePreference {
-  try {
-    const saved = localStorage.getItem(LANG_PREF_STORAGE_KEY);
-    if (
-      saved === 'auto' ||
-      saved === 'pt' ||
-      saved === 'en' ||
-      saved === 'fr' ||
-      saved === 'es'
-    ) {
-      return saved;
-    }
-    // Check legacy key only if user explicitly persisted a non-default choice previously
-    const legacy = localStorage.getItem(LEGACY_LANG_STORAGE_KEY);
-    if (legacy === 'en' || legacy === 'fr' || legacy === 'es') {
-      return legacy;
-    }
-  } catch {
-    // Ignore storage errors
+  const saved = safeStorage.getItem(LANG_PREF_STORAGE_KEY);
+  if (
+    saved === 'auto' ||
+    saved === 'pt' ||
+    saved === 'en' ||
+    saved === 'fr' ||
+    saved === 'es'
+  ) {
+    return saved;
+  }
+  // Check legacy key only if user explicitly persisted a non-default choice previously
+  const legacy = safeStorage.getItem(LEGACY_LANG_STORAGE_KEY);
+  if (legacy === 'en' || legacy === 'fr' || legacy === 'es') {
+    return legacy;
   }
   return 'auto';
 }
 
 export function saveLanguagePreference(pref: LanguagePreference): void {
-  try {
-    localStorage.setItem(LANG_PREF_STORAGE_KEY, pref);
-  } catch {
-    // Ignore storage errors
-  }
+  safeStorage.setItem(LANG_PREF_STORAGE_KEY, pref);
 }
 
 export function resolveEffectiveLanguage(pref: LanguagePreference): {

@@ -33,6 +33,11 @@ export interface AppDictionary {
   watchVideo: string;
   playVideo: string;
   seeAllVideos: string;
+  videoQualityLabel: string;
+  videoQualityAuto: string;
+  theaterMode: string;
+  normalView: string;
+  openVideoOriginal: string;
   readArticle: string;
   readSource: string;
   saveFavorite: string;
@@ -172,6 +177,11 @@ export const DICTIONARIES: Record<SupportedLanguage, AppDictionary> = {
     watchVideo: 'Assistir vídeo',
     playVideo: 'Reproduzir',
     seeAllVideos: 'Ver todos os vídeos',
+    videoQualityLabel: 'Qualidade',
+    videoQualityAuto: 'Auto (Máxima)',
+    theaterMode: 'Modo Cinema HD',
+    normalView: 'Vista normal',
+    openVideoOriginal: 'Abrir player original',
     readArticle: 'Ler notícia completa',
     readSource: 'Ler na fonte original',
     saveFavorite: 'Guardar favorito',
@@ -338,6 +348,11 @@ export const DICTIONARIES: Record<SupportedLanguage, AppDictionary> = {
     watchVideo: 'Watch video',
     playVideo: 'Play',
     seeAllVideos: 'See all videos',
+    videoQualityLabel: 'Quality',
+    videoQualityAuto: 'Auto (Max HD)',
+    theaterMode: 'Theater Mode',
+    normalView: 'Standard view',
+    openVideoOriginal: 'Open original player',
     readArticle: 'Read full story',
     readSource: 'Read original source',
     saveFavorite: 'Save favorite',
@@ -502,6 +517,11 @@ export const DICTIONARIES: Record<SupportedLanguage, AppDictionary> = {
     watchVideo: 'Regarder la vidéo',
     playVideo: 'Lire',
     seeAllVideos: 'Voir toutes les vidéos',
+    videoQualityLabel: 'Qualité',
+    videoQualityAuto: 'Auto (HD Max)',
+    theaterMode: 'Mode Cinéma',
+    normalView: 'Vue normale',
+    openVideoOriginal: 'Ouvrir le lecteur',
     readArticle: 'Lire l’article',
     readSource: 'Source originale',
     saveFavorite: 'Enregistrer',
@@ -666,6 +686,11 @@ export const DICTIONARIES: Record<SupportedLanguage, AppDictionary> = {
     watchVideo: 'Ver vídeo',
     playVideo: 'Reproducir',
     seeAllVideos: 'Ver todos los vídeos',
+    videoQualityLabel: 'Calidad',
+    videoQualityAuto: 'Auto (Máx. HD)',
+    theaterMode: 'Modo Cine HD',
+    normalView: 'Vista normal',
+    openVideoOriginal: 'Abrir reproductor',
     readArticle: 'Leer noticia',
     readSource: 'Fuente original',
     saveFavorite: 'Guardar',

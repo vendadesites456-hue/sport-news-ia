@@ -1,4 +1,5 @@
 import type { SupportedLanguage } from '../shared/types.ts';
+import { safeDateParse } from './browserCompat.ts';
 
 const INTL_LOCALE: Record<SupportedLanguage, string> = {
   pt: 'pt-PT',
@@ -8,7 +9,7 @@ const INTL_LOCALE: Record<SupportedLanguage, string> = {
 };
 
 export function formatRelativeTime(isoDate: string, lang: SupportedLanguage = 'pt'): string {
-  const timestamp = Date.parse(isoDate);
+  const timestamp = safeDateParse(isoDate);
   if (Number.isNaN(timestamp)) {
     return lang === 'en' ? 'Now' : lang === 'fr' ? 'Maintenant' : lang === 'es' ? 'Ahora' : 'Agora';
   }
@@ -72,7 +73,7 @@ export function formatRelativeTime(isoDate: string, lang: SupportedLanguage = 'p
 }
 
 export function formatClockTime(isoDate: string, lang: SupportedLanguage = 'pt'): string {
-  const timestamp = Date.parse(isoDate);
+  const timestamp = safeDateParse(isoDate);
   if (Number.isNaN(timestamp)) return '--:--';
   try {
     return new Intl.DateTimeFormat(INTL_LOCALE[lang], {
@@ -85,7 +86,7 @@ export function formatClockTime(isoDate: string, lang: SupportedLanguage = 'pt')
 }
 
 export function formatFullDate(isoDate: string, lang: SupportedLanguage = 'pt'): string {
-  const timestamp = Date.parse(isoDate);
+  const timestamp = safeDateParse(isoDate);
   if (Number.isNaN(timestamp)) return '';
   try {
     return new Intl.DateTimeFormat(INTL_LOCALE[lang], {

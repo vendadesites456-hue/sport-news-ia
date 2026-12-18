@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sports-news-ia-v2';
+const CACHE_NAME = 'arenapress-v3';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -6,6 +6,8 @@ const SHELL_ASSETS = [
   '/pwa-192x192.png',
   '/pwa-512x512.png',
   '/apple-touch-icon.png',
+  '/favicon.ico',
+  '/icon.svg',
 ];
 
 self.addEventListener('install', (event) => {
@@ -17,9 +19,12 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      )
+      .then(() => self.clients.claim())
   );
 });
 
@@ -27,12 +32,27 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
-  const url = new URL(req.url);
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+
+  // Skip browser extension & non-HTTP(S) schemes (Chrome/Firefox/Safari extensions)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
   if (url.pathname.startsWith('/api/')) {
-    // Never cache SSE streams or API mutations; allow network-first fallback for /api/news
     if (url.pathname === '/api/stream') return;
     event.respondWith(
-      fetch(req).catch(() => caches.match(req))
+      fetch(req).catch(async () => {
+        const cachedApi = await caches.match(req);
+        if (cachedApi) return cachedApi;
+        return new Response(JSON.stringify({ error: 'Offline', articles: [] }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      })
     );
     return;
   }
@@ -43,11 +63,21 @@ self.addEventListener('fetch', (event) => {
         .then((res) => {
           if (res && res.status === 200 && url.origin === self.location.origin) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => undefined);
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(req, copy))
+              .catch(() => undefined);
           }
           return res;
         })
-        .catch(() => cached);
+        .catch(async () => {
+          if (cached) return cached;
+          if (req.mode === 'navigate') {
+            const shell = await caches.match('/');
+            if (shell) return shell;
+          }
+          return new Response('', { status: 504, statusText: 'Gateway Timeout' });
+        });
       return cached || networkFetch;
     })
   );
@@ -72,6 +102,7 @@ self.addEventListener('notificationclick', (event) => {
       if (self.clients.openWindow) {
         return self.clients.openWindow(targetUrl);
       }
+      return undefined;
     })
   );
 });

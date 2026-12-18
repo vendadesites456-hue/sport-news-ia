@@ -43,7 +43,16 @@ import {
 } from './shared/types.ts';
 import { formatClockTime, formatRelativeTime } from './utils/formatters.ts';
 import { apiUrl } from './utils/apiClient.ts';
+import {
+  addMediaQueryListener,
+  browserFeatures,
+  fetchWithTimeout,
+  safeDateParse,
+  safeMatchMedia,
+  safeStorage,
+} from './utils/browserCompat.ts';
 import { UI_STRINGS } from './utils/i18n.ts';
+import { getEnhancedVideoPoster } from './utils/videoUtils.ts';
 import {
   getTranslationCacheKey,
   loadCachedTranslations,
@@ -72,7 +81,7 @@ const FEED_CACHE_STORAGE_KEY = 'sportsnewsia_feed_cache_v1';
 
 function loadCachedArticles(): NewsArticle[] {
   try {
-    const raw = localStorage.getItem(FEED_CACHE_STORAGE_KEY);
+    const raw = safeStorage.getItem(FEED_CACHE_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as NewsArticle[]) : [];
@@ -172,25 +181,31 @@ export default function App() {
   // Stream status
   const [streamStatus, setStreamStatus] = useState<'connected' | 'reconnecting'>('reconnecting');
 
-  // Theme (Light/Dark)
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === 'dark') return true;
-      if (saved === 'light') return false;
-      return (
-        typeof window !== 'undefined' &&
-        window.matchMedia?.('(prefers-color-scheme: dark)').matches
-      );
-    } catch {
-      return false;
-    }
+  // Theme (Light/Dark) with OS preference tracking when not manually overridden
+  const [hasManualTheme, setHasManualTheme] = useState<boolean>(() => {
+    const saved = safeStorage.getItem(THEME_STORAGE_KEY);
+    return saved === 'dark' || saved === 'light';
   });
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    const saved = safeStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark') return true;
+    if (saved === 'light') return false;
+    return Boolean(safeMatchMedia('(prefers-color-scheme: dark)')?.matches);
+  });
+
+  const handleToggleTheme = useCallback(() => {
+    setHasManualTheme(true);
+    setIsDark((prev) => {
+      const next = !prev;
+      safeStorage.setItem(THEME_STORAGE_KEY, next ? 'dark' : 'light');
+      return next;
+    });
+  }, []);
 
   // Saved Favorites & Reading History
   const [savedArticles, setSavedArticles] = useState<NewsArticle[]>(() => {
     try {
-      const raw = localStorage.getItem(SAVED_STORAGE_KEY);
+      const raw = safeStorage.getItem(SAVED_STORAGE_KEY);
       return raw ? (JSON.parse(raw) as NewsArticle[]) : [];
     } catch {
       return [];
@@ -199,7 +214,7 @@ export default function App() {
 
   const [readHistory, setReadHistory] = useState<ReadHistoryItem[]>(() => {
     try {
-      const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+      const raw = safeStorage.getItem(HISTORY_STORAGE_KEY);
       return raw ? (JSON.parse(raw) as ReadHistoryItem[]) : [];
     } catch {
       return [];
@@ -208,6 +223,7 @@ export default function App() {
 
   // Active Article Modal
   const [activeArticle, setActiveArticle] = useState<NewsArticle | null>(null);
+  const closedByPopStateRef = useRef(false);
 
   // Personalized Push Notifications
   const [pushPrefs, setPushPrefs] = useState<PushPreferences>(() => loadPushPreferences());
@@ -215,7 +231,7 @@ export default function App() {
   const [permissionStatus, setPermissionStatus] = useState<NotificationPermission | 'unsupported'>(
     () => {
       try {
-        return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+        return !browserFeatures.hasNotifications() ? 'unsupported' : Notification.permission;
       } catch {
         return 'unsupported';
       }
@@ -230,7 +246,7 @@ export default function App() {
 
   const t = UI_STRINGS[uiLanguage];
 
-  // Sync dark class
+  // Sync dark class & watch OS prefers-color-scheme changes if user hasn't picked manually
   useEffect(() => {
     const root = document.documentElement;
     if (isDark) {
@@ -238,12 +254,15 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
-    } catch {
-      // Ignore
-    }
   }, [isDark]);
+
+  useEffect(() => {
+    if (hasManualTheme) return;
+    const mq = safeMatchMedia('(prefers-color-scheme: dark)');
+    return addMediaQueryListener(mq, (e) => {
+      setIsDark(e.matches);
+    });
+  }, [hasManualTheme]);
 
   // Sync html lang attribute dynamically
   useEffect(() => {
@@ -254,10 +273,10 @@ export default function App() {
     }
   }, [uiLanguage]);
 
-  // Persist Favorites & History
+  // Persist Favorites & History via safeStorage
   useEffect(() => {
     try {
-      localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(savedArticles));
+      safeStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(savedArticles));
     } catch {
       // Ignore
     }
@@ -265,7 +284,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(readHistory.slice(0, 60)));
+      safeStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(readHistory.slice(0, 60)));
     } catch {
       // Ignore
     }
@@ -299,17 +318,27 @@ export default function App() {
     }
 
     void registerNotificationWorker();
-    void fetch(apiUrl('/api/config'))
+    void fetchWithTimeout(apiUrl('/api/config'), {}, 10_000)
       .then((res) => (res.ok ? res.json() : null))
       .then((cfg) => {
         if (cfg?.adMob) setAdMobStatus(cfg.adMob as AdMobConfigStatus);
       })
       .catch(() => undefined);
 
-    if ('serviceWorker' in navigator) {
+    if (browserFeatures.hasServiceWorker()) {
       const handleMsg = (event: MessageEvent) => {
         if (event.data?.type === 'OPEN_ARTICLE' && event.data?.url) {
-          window.open(event.data.url as string, '_blank', 'noopener,noreferrer');
+          try {
+            const a = document.createElement('a');
+            a.href = String(event.data.url);
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          } catch {
+            // Ignore navigation restriction
+          }
         }
       };
       navigator.serviceWorker.addEventListener('message', handleMsg);
@@ -317,15 +346,34 @@ export default function App() {
     }
   }, []);
 
-  // Support Android hardware Back button / browser Back to close article modal
+  // Support Android hardware Back button / browser Back to close article modal without orphan history entries
   useEffect(() => {
     if (!activeArticle) return;
-    window.history.pushState({ modal: 'article' }, '');
+    closedByPopStateRef.current = false;
+    try {
+      window.history.pushState({ modal: 'article' }, '');
+    } catch {
+      return;
+    }
+
     const onPopState = () => {
+      closedByPopStateRef.current = true;
       setActiveArticle(null);
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (!closedByPopStateRef.current) {
+        try {
+          const state = window.history.state as { modal?: string } | null;
+          if (state?.modal === 'article') {
+            window.history.back();
+          }
+        } catch {
+          // Ignore history restriction
+        }
+      }
+    };
   }, [activeArticle]);
 
   const showToast = useCallback((article: NewsArticle, reason: string) => {
@@ -393,7 +441,7 @@ export default function App() {
         const queryStr = params.toString();
         const endpoint = apiUrl(queryStr ? `/api/news?${queryStr}` : '/api/news');
 
-        const res = await fetch(endpoint);
+        const res = await fetchWithTimeout(endpoint, {}, 15_000);
         if (!res.ok) throw new Error(t.serverError);
         const data = (await res.json()) as NewsFeedResponse;
 
@@ -405,11 +453,11 @@ export default function App() {
               map.set(item.id, item);
             }
             return Array.from(map.values()).sort(
-              (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
+              (a, b) => (safeDateParse(b.pubDate) || 0) - (safeDateParse(a.pubDate) || 0)
             );
           })();
           try {
-            localStorage.setItem(FEED_CACHE_STORAGE_KEY, JSON.stringify(merged.slice(0, 180)));
+            safeStorage.setItem(FEED_CACHE_STORAGE_KEY, JSON.stringify(merged.slice(0, 180)));
           } catch {
             // Ignore quota errors
           }
@@ -431,17 +479,18 @@ export default function App() {
     void fetchFeed(effectiveModality, debouncedSearch, videoOnly);
   }, [fetchFeed, effectiveModality, debouncedSearch, videoOnly]);
 
-  // Real-time SSE connection + periodic polling fallback for restrictive networks
+  // Real-time SSE connection + background resume & polling fallback for Safari/iOS/Samsung/Firefox
   useEffect(() => {
     let eventSource: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
-      if (typeof EventSource === 'undefined') {
+      if (!browserFeatures.hasEventSource()) {
         setStreamStatus('reconnecting');
         return;
       }
       try {
+        eventSource?.close();
         eventSource = new EventSource(apiUrl('/api/stream'));
 
         eventSource.addEventListener('connected', () => {
@@ -462,10 +511,10 @@ export default function App() {
               const fresh = payload.articles.filter((a) => !existingIds.has(a.id));
               if (fresh.length === 0) return prev;
               const next = [...fresh, ...prev].sort(
-                (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
+                (a, b) => (safeDateParse(b.pubDate) || 0) - (safeDateParse(a.pubDate) || 0)
               );
               try {
-                localStorage.setItem(FEED_CACHE_STORAGE_KEY, JSON.stringify(next.slice(0, 180)));
+                safeStorage.setItem(FEED_CACHE_STORAGE_KEY, JSON.stringify(next.slice(0, 180)));
               } catch {
                 // Ignore
               }
@@ -500,6 +549,19 @@ export default function App() {
 
     connect();
 
+    const handleVisibilityOrOnline = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!eventSource || eventSource.readyState === 2) {
+        connect();
+      }
+      void fetchFeed(effectiveModality, debouncedSearch, videoOnly);
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    }
+    window.addEventListener('online', handleVisibilityOrOnline);
+
     const fallbackPollTimer = setInterval(() => {
       void fetchFeed(effectiveModality, debouncedSearch, videoOnly);
     }, 3 * 60 * 1000);
@@ -507,20 +569,28 @@ export default function App() {
     return () => {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       clearInterval(fallbackPollTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      }
+      window.removeEventListener('online', handleVisibilityOrOnline);
       eventSource?.close();
     };
-  }, [triggerAlertForArticle, fetchFeed, effectiveModality, debouncedSearch, videoOnly]);
+  }, [triggerAlertForArticle, fetchFeed, effectiveModality, debouncedSearch, videoOnly, uiLanguage]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(apiUrl('/api/news/refresh'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ modality: effectiveModality }),
-      });
+      const res = await fetchWithTimeout(
+        apiUrl('/api/news/refresh'),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ modality: effectiveModality }),
+        },
+        20_000
+      );
       if (!res.ok) throw new Error(t.refreshError);
       const data = (await res.json()) as NewsFeedResponse & {
         addedArticles?: NewsArticle[];
@@ -532,7 +602,7 @@ export default function App() {
           map.set(item.id, item);
         }
         return Array.from(map.values()).sort(
-          (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
+          (a, b) => (safeDateParse(b.pubDate) || 0) - (safeDateParse(a.pubDate) || 0)
         );
       });
       setLastUpdatedAt(data.lastUpdatedAt);
@@ -590,10 +660,11 @@ export default function App() {
           return false;
         }
         if (!ignoreDateWindow) {
+          const pubTs = safeDateParse(article.pubDate);
           if (dateWindow === '24h') {
-            if (Date.parse(article.pubDate) < Date.now() - 24 * 60 * 60 * 1000) return false;
+            if (!Number.isNaN(pubTs) && pubTs < Date.now() - 24 * 60 * 60 * 1000) return false;
           } else if (dateWindow === '7d') {
-            if (Date.parse(article.pubDate) < Date.now() - 7 * 24 * 60 * 60 * 1000) return false;
+            if (!Number.isNaN(pubTs) && pubTs < Date.now() - 7 * 24 * 60 * 60 * 1000) return false;
           }
         }
 
@@ -644,10 +715,10 @@ export default function App() {
     if (sortMode === 'relevance') {
       list.sort((a, b) => {
         if (b.relevanceScore !== a.relevanceScore) return b.relevanceScore - a.relevanceScore;
-        return Date.parse(b.pubDate) - Date.parse(a.pubDate);
+        return (safeDateParse(b.pubDate) || 0) - (safeDateParse(a.pubDate) || 0);
       });
     } else {
-      list.sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate));
+      list.sort((a, b) => (safeDateParse(b.pubDate) || 0) - (safeDateParse(a.pubDate) || 0));
     }
 
     return { filteredArticles: list, clientArchiveFallback: usedFallback };
@@ -878,7 +949,7 @@ export default function App() {
   return (
     <div
       id="top"
-      className="min-h-screen flex flex-col bg-[#F7F8F6] dark:bg-[#0B0F14] text-[#111827] dark:text-[#F3F4F6] transition-colors pb-16 md:pb-0"
+      className="min-h-screen min-h-dvh flex flex-col bg-[#F7F8F6] dark:bg-[#0B0F14] text-[#111827] dark:text-[#F3F4F6] transition-colors pb-16 md:pb-0"
     >
       <Header
         activeTab={activeTab}
@@ -928,7 +999,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setIsDark((d) => !d)}
+                  onClick={handleToggleTheme}
                   aria-pressed={isDark}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0"
                 >
@@ -1026,7 +1097,7 @@ export default function App() {
           aria-label={t.allModalities}
           className="border-b border-neutral-200 dark:border-neutral-800 bg-[#F7F8F6] dark:bg-[#0B0F14]"
         >
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center gap-1.5 overflow-x-auto">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center gap-1.5 overflow-x-auto scroll-touch">
             <button
               type="button"
               onClick={() => {
@@ -1083,7 +1154,7 @@ export default function App() {
           aria-label={t.modalitiesDirectory}
           className="border-b border-neutral-200 dark:border-neutral-800 bg-[#F7F8F6] dark:bg-[#0B0F14]"
         >
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center gap-1.5 overflow-x-auto">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center gap-1.5 overflow-x-auto scroll-touch">
             {PRIORITY_COMPETITIONS[activeTab].map((comp) => {
               const active = subCompetition === comp.id;
               return (
@@ -1114,7 +1185,7 @@ export default function App() {
             detectionSource={detectionSource}
             onChangeLanguagePref={handleChangeLanguagePref}
             isDark={isDark}
-            onToggleDark={() => setIsDark((d) => !d)}
+            onToggleDark={handleToggleTheme}
             savedArticles={savedArticles}
             onRemoveSaved={handleToggleSave}
             readHistory={readHistory}
@@ -1243,15 +1314,29 @@ export default function App() {
                             className="relative block w-full h-full min-h-[250px] lg:min-h-[380px] rounded-xl overflow-hidden bg-neutral-200 dark:bg-neutral-900 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
                           >
                             <ArticleImage
-                              src={leadArticle.imageUrl}
-                              fallbackSrc={leadArticle.fallbackImage}
+                              src={
+                                getEnhancedVideoPoster(
+                                  leadArticle.videoUrl,
+                                  leadArticle.imageUrl,
+                                  leadArticle.fallbackImage,
+                                  leadArticle.link
+                                ).primary
+                              }
+                              fallbackSrc={
+                                getEnhancedVideoPoster(
+                                  leadArticle.videoUrl,
+                                  leadArticle.imageUrl,
+                                  leadArticle.fallbackImage,
+                                  leadArticle.link
+                                ).fallback
+                              }
                               alt={leadView.title}
                               className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                             />
                             {leadArticle.videoUrl && (
-                              <span className="absolute bottom-4 left-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/75 text-white text-xs font-semibold">
+                              <span className="absolute bottom-4 left-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/80 text-white text-xs font-semibold">
                                 <Play className="w-3.5 h-3.5 fill-current" />
-                                {t.watchVideo}
+                                {t.watchVideo} · HD
                               </span>
                             )}
                           </button>
@@ -1369,15 +1454,29 @@ export default function App() {
                               className="relative aspect-4/3 w-full overflow-hidden bg-neutral-100 dark:bg-neutral-900 group focus-visible:outline-none"
                             >
                               <ArticleImage
-                                src={article.imageUrl}
-                                fallbackSrc={article.fallbackImage}
+                                src={
+                                  getEnhancedVideoPoster(
+                                    article.videoUrl,
+                                    article.imageUrl,
+                                    article.fallbackImage,
+                                    article.link
+                                  ).primary
+                                }
+                                fallbackSrc={
+                                  getEnhancedVideoPoster(
+                                    article.videoUrl,
+                                    article.imageUrl,
+                                    article.fallbackImage,
+                                    article.link
+                                  ).fallback
+                                }
                                 alt={view.title}
                                 className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                               />
                               {article.videoUrl && (
-                                <span className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/75 text-white text-[11px] font-semibold">
+                                <span className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/80 text-white text-[11px] font-semibold">
                                   <Play className="w-3 h-3 fill-current" />
-                                  {t.videoBadge}
+                                  {t.videoBadge} · HD
                                 </span>
                               )}
                             </button>
@@ -1482,15 +1581,29 @@ export default function App() {
                           >
                             <div className="relative aspect-video w-full rounded-lg overflow-hidden bg-neutral-900">
                               <ArticleImage
-                                src={vid.imageUrl}
-                                fallbackSrc={vid.fallbackImage}
+                                src={
+                                  getEnhancedVideoPoster(
+                                    vid.videoUrl,
+                                    vid.imageUrl,
+                                    vid.fallbackImage,
+                                    vid.link
+                                  ).primary
+                                }
+                                fallbackSrc={
+                                  getEnhancedVideoPoster(
+                                    vid.videoUrl,
+                                    vid.imageUrl,
+                                    vid.fallbackImage,
+                                    vid.link
+                                  ).fallback
+                                }
                                 alt={vidView.title}
                                 className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                               />
                               <span className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent" />
                               <span className="absolute bottom-2.5 left-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-700 text-white text-[11px] font-semibold">
                                 <Play className="w-3 h-3 fill-current" />
-                                {t.playVideo}
+                                {t.playVideo} · HD
                               </span>
                             </div>
                             <div className="space-y-1">
@@ -1551,15 +1664,29 @@ export default function App() {
                                 className="relative w-full sm:w-44 aspect-4/3 rounded-lg overflow-hidden bg-neutral-100 dark:bg-neutral-900 shrink-0 focus-visible:outline-none"
                               >
                                 <ArticleImage
-                                  src={article.imageUrl}
-                                  fallbackSrc={article.fallbackImage}
+                                  src={
+                                    getEnhancedVideoPoster(
+                                      article.videoUrl,
+                                      article.imageUrl,
+                                      article.fallbackImage,
+                                      article.link
+                                    ).primary
+                                  }
+                                  fallbackSrc={
+                                    getEnhancedVideoPoster(
+                                      article.videoUrl,
+                                      article.imageUrl,
+                                      article.fallbackImage,
+                                      article.link
+                                    ).fallback
+                                  }
                                   alt={view.title}
                                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                                 />
                                 {article.videoUrl && (
-                                  <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/75 text-white text-[10px] font-semibold">
+                                  <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/80 text-white text-[10px] font-semibold">
                                     <Play className="w-2.5 h-2.5 fill-current" />
-                                    {t.videoBadge}
+                                    {t.videoBadge} · HD
                                   </span>
                                 )}
                               </button>

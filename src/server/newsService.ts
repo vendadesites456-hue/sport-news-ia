@@ -296,11 +296,21 @@ function classifyArticle(
   return { modality: 'outros', competitionTag: 'Desporto Internacional', relevanceScore: 65 };
 }
 
+function safeTs(raw?: string): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 function normalizePubDate(raw?: string): string {
-  if (!raw) return new Date().toISOString();
-  const isoCandidate = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`;
-  const parsed = Date.parse(isoCandidate);
-  if (Number.isNaN(parsed)) return new Date().toISOString();
+  const parsed = safeTs(raw);
+  if (parsed <= 0) return new Date().toISOString();
   return new Date(parsed).toISOString();
 }
 
@@ -539,10 +549,10 @@ class SportsNewsEngine {
       if (!ignoreDateWindow) {
         if (filters?.dateWindow === '24h') {
           const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-          list = list.filter((a) => Date.parse(a.pubDate) >= cutoff);
+          list = list.filter((a) => safeTs(a.pubDate) >= cutoff);
         } else if (filters?.dateWindow === '7d') {
           const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-          list = list.filter((a) => Date.parse(a.pubDate) >= cutoff);
+          list = list.filter((a) => safeTs(a.pubDate) >= cutoff);
         }
       }
 
@@ -579,10 +589,10 @@ class SportsNewsEngine {
         if (b.relevanceScore !== a.relevanceScore) {
           return b.relevanceScore - a.relevanceScore;
         }
-        return Date.parse(b.pubDate) - Date.parse(a.pubDate);
+        return safeTs(b.pubDate) - safeTs(a.pubDate);
       });
     } else {
-      list.sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate));
+      list.sort((a, b) => safeTs(b.pubDate) - safeTs(a.pubDate));
     }
 
     return {
@@ -775,13 +785,27 @@ class SportsNewsEngine {
           bucket
         );
 
+        const resolvedVideoUrl =
+          raw.video_url && raw.video_url.startsWith('http') ? raw.video_url : null;
+        let resolvedImageUrl =
+          raw.image_url && raw.image_url.startsWith('http') ? raw.image_url : null;
+        if (resolvedVideoUrl) {
+          const ytMatch = resolvedVideoUrl.match(/(?:v=|youtu\.be\/|\/shorts\/)([A-Za-z0-9_-]{6,})/);
+          if (
+            ytMatch?.[1] &&
+            (!resolvedImageUrl || /(?:220x220|150x150|thumb|small)/i.test(resolvedImageUrl))
+          ) {
+            resolvedImageUrl = `https://i.ytimg.com/vi/${ytMatch[1]}/maxresdefault.jpg`;
+          }
+        }
+
         mapped.push({
           id,
           title,
           description,
           link: raw.link!,
-          imageUrl: raw.image_url && raw.image_url.startsWith('http') ? raw.image_url : null,
-          videoUrl: raw.video_url && raw.video_url.startsWith('http') ? raw.video_url : null,
+          imageUrl: resolvedImageUrl,
+          videoUrl: resolvedVideoUrl,
           fallbackImage: MODALITY_MAP[modality].fallbackImage,
           sourceName: raw.source_name || raw.source_id || 'Redação Desportiva',
           sourceIcon: raw.source_icon || null,
@@ -805,7 +829,7 @@ class SportsNewsEngine {
   private trimStore(): void {
     if (this.articlesById.size <= 750) return;
     const sorted = Array.from(this.articlesById.values()).sort(
-      (a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)
+      (a, b) => safeTs(b.pubDate) - safeTs(a.pubDate)
     );
     const keep = sorted.slice(0, 700);
     this.articlesById = new Map(keep.map((a) => [a.id, a]));
@@ -847,7 +871,7 @@ class SportsNewsEngine {
         fs.mkdirSync(dir, { recursive: true });
       }
       const sorted = Array.from(this.articlesById.values())
-        .sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate))
+        .sort((a, b) => safeTs(b.pubDate) - safeTs(a.pubDate))
         .slice(0, 700);
       const payload: PersistedArchiveFile = {
         savedAt: this.lastUpdatedAt,

@@ -279,7 +279,24 @@ function extractImageUrl(block: string): string | null {
     block.match(/<img[^>]+src=["']([^"']+)["']/i);
   const candidate = mediaMatch?.[1]?.trim();
   if (!candidate || !candidate.startsWith('http')) return null;
+  if (/\.(mp4|m3u8|webm|mov)(\?|$)/i.test(candidate)) return null;
   return candidate;
+}
+
+function extractVideoUrl(block: string, link: string): string | null {
+  const mediaVideoMatch =
+    block.match(/<media:content[^>]+type=["']video\/[^"']+["'][^>]+url=["']([^"']+)["']/i) ||
+    block.match(/<media:content[^>]+url=["']([^"']+\.(?:mp4|m3u8|webm|mov)[^"']*)["']/i) ||
+    block.match(/<enclosure[^>]+type=["']video\/[^"']+["'][^>]+url=["']([^"']+)["']/i) ||
+    block.match(/<enclosure[^>]+url=["']([^"']+\.(?:mp4|m3u8|webm|mov)[^"']*)["']/i);
+  const candidate = mediaVideoMatch?.[1]?.trim();
+  if (candidate && candidate.startsWith('http')) {
+    return candidate;
+  }
+  if (/(youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/shorts\/|vimeo\.com\/\d+)/i.test(link)) {
+    return link;
+  }
+  return null;
 }
 
 function inferCompetitionFromText(text: string, fallbackTag: string): string {
@@ -349,7 +366,14 @@ export async function fetchRssSource(source: RssFeedSource, limit = 16): Promise
         ? new Date().toISOString()
         : new Date(parsedDate).toISOString();
 
-      const imageUrl = extractImageUrl(itemXml);
+      const videoUrl = extractVideoUrl(itemXml, link);
+      let imageUrl = extractImageUrl(itemXml);
+      if (videoUrl && !imageUrl) {
+        const ytMatch = videoUrl.match(/(?:v=|youtu\.be\/|\/shorts\/)([A-Za-z0-9_-]{6,})/);
+        if (ytMatch?.[1]) {
+          imageUrl = `https://i.ytimg.com/vi/${ytMatch[1]}/maxresdefault.jpg`;
+        }
+      }
       const competitionTag = inferCompetitionFromText(`${title} ${description}`, source.competitionTag);
 
       const linkHash = createHash('sha256').update(link).digest('hex').slice(0, 20);
@@ -359,7 +383,7 @@ export async function fetchRssSource(source: RssFeedSource, limit = 16): Promise
         description,
         link,
         imageUrl,
-        videoUrl: null,
+        videoUrl,
         fallbackImage: MODALITY_MAP[source.modality].fallbackImage,
         sourceName: resolvedSourceName,
         sourceIcon: null,

@@ -15,16 +15,43 @@ const app = express();
 
 app.use(express.json());
 
-// Allow requests from any browser origin, Android Capacitor WebView, or hosted mirror
+// Allow requests from any browser origin, Android Capacitor WebView, iOS WKWebView, or hosted mirror
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, Cache-Control, X-Requested-With'
+  );
+  res.setHeader('Access-Control-Max-Age', '86400');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
   }
   next();
+});
+
+// Ensure cross-browser PWA headers for Service Worker and Web App Manifest
+app.get('/sw.js', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Service-Worker-Allowed', '/');
+  next();
+});
+
+app.get('/manifest.webmanifest', (_req, res) => {
+  const distManifest = path.resolve(__dirname, 'dist', 'manifest.webmanifest');
+  const publicManifest = path.resolve(__dirname, 'public', 'manifest.webmanifest');
+  const manifestPath =
+    process.env.NODE_ENV === 'production' && fs.existsSync(distManifest)
+      ? distManifest
+      : publicManifest;
+  if (fs.existsSync(manifestPath)) {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(manifestPath);
+    return;
+  }
+  res.status(404).end();
 });
 
 // Health check
@@ -202,14 +229,21 @@ app.post('/api/translate', async (req, res) => {
 
 // Real-time Server-Sent Events (SSE) stream
 app.get('/api/stream', async (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+  res.write(': connected\n\n');
 
   const sendEvent = (eventName: string, payload: unknown) => {
-    res.write(`event: ${eventName}\n`);
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    try {
+      if (res.writableEnded) return;
+      res.write(`event: ${eventName}\n`);
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      // Ignore broken pipe when browser tab closes mid-write
+    }
   };
 
   sendEvent('connected', {
@@ -249,7 +283,17 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(`${path.sep}sw.js`)) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (_req, res) => {
       const indexFile = path.join(distPath, 'index.html');
       if (fs.existsSync(indexFile)) {

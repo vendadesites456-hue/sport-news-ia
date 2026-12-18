@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Gamepad2 } from 'lucide-react';
 
 interface ArticleImageProps {
@@ -12,6 +12,18 @@ export function ArticleImage({ src, fallbackSrc, alt, className = '' }: ArticleI
   const [stage, setStage] = useState<'primary' | 'fallback' | 'placeholder'>(
     src ? 'primary' : 'fallback'
   );
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    setStage(src ? 'primary' : 'fallback');
+  }, [src, fallbackSrc]);
+
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth === 0) {
+      setStage((prev) => (prev === 'primary' ? 'fallback' : 'placeholder'));
+    }
+  }, [stage, src, fallbackSrc]);
 
   if (stage === 'placeholder') {
     return (
@@ -30,10 +42,12 @@ export function ArticleImage({ src, fallbackSrc, alt, className = '' }: ArticleI
 
   return (
     <img
+      ref={imgRef}
       src={activeSrc}
       alt={alt}
       referrerPolicy="no-referrer"
       loading="lazy"
+      decoding="async"
       onError={() => {
         if (stage === 'primary') {
           setStage('fallback');

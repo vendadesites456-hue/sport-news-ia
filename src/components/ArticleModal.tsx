@@ -11,8 +11,12 @@ import {
 } from 'lucide-react';
 import { MODALITY_MAP, type NewsArticle, type SupportedLanguage } from '../shared/types.ts';
 import { formatFullDate } from '../utils/formatters.ts';
+import { browserFeatures, copyTextSafe } from '../utils/browserCompat.ts';
 import { UI_STRINGS } from '../utils/i18n.ts';
-import { ArticleImage } from './ArticleImage.tsx';
+import { classifyVideoSource, getYouTubeEmbedUrl } from '../utils/videoUtils.ts';
+import { VideoPlayer } from './VideoPlayer.tsx';
+
+export { getYouTubeEmbedUrl };
 
 interface ArticleModalProps {
   article: NewsArticle | null;
@@ -29,23 +33,6 @@ interface ArticleModalProps {
   onAddKeywordAlert: (keyword: string) => void;
 }
 
-function getYouTubeEmbedUrl(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    if (parsed.hostname.includes('youtube.com')) {
-      const id = parsed.searchParams.get('v');
-      return id ? `https://www.youtube.com/embed/${id}?rel=0` : null;
-    }
-    if (parsed.hostname === 'youtu.be') {
-      const id = parsed.pathname.replace('/', '').trim();
-      return id ? `https://www.youtube.com/embed/${id}?rel=0` : null;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export function ArticleModal({
   article,
   language,
@@ -60,13 +47,13 @@ export function ArticleModal({
   onToggleSave,
   onAddKeywordAlert,
 }: ArticleModalProps) {
-  const [videoFailed, setVideoFailed] = useState(false);
+  const [theaterMode, setTheaterMode] = useState(false);
   const [copied, setCopied] = useState(false);
   const t = UI_STRINGS[language];
 
   useEffect(() => {
-    setVideoFailed(false);
     setCopied(false);
+    setTheaterMode(false);
   }, [article?.id]);
 
   useEffect(() => {
@@ -89,16 +76,14 @@ export function ArticleModal({
       : article.description;
 
   const modalityMeta = MODALITY_MAP[article.modality];
-  const youtubeEmbed = article.videoUrl
-    ? getYouTubeEmbedUrl(article.videoUrl)
-    : getYouTubeEmbedUrl(article.link);
+  const hasVideo = classifyVideoSource(article.videoUrl, article.link).kind !== 'none';
 
   const shareText = `${displayTitle} — ArenaPress`;
   const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(`${shareText}\n${article.link}`)}`;
   const xShareUrl = `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}&url=${encodeURIComponent(article.link)}`;
 
   const handleNativeShare = async () => {
-    if (navigator.share) {
+    if (browserFeatures.hasWebShare()) {
       try {
         await navigator.share({
           title: displayTitle,
@@ -110,22 +95,18 @@ export function ArticleModal({
         // User canceled or unsupported
       }
     }
-    try {
-      await navigator.clipboard.writeText(article.link);
+    const ok = await copyTextSafe(article.link);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
-    } catch {
-      // Ignore clipboard restrictions
     }
   };
 
   const handleCopyLink = async () => {
-    try {
-      await navigator.clipboard.writeText(article.link);
+    const ok = await copyTextSafe(article.link);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
-    } catch {
-      // Ignore clipboard restrictions
     }
   };
 
@@ -138,7 +119,9 @@ export function ArticleModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#131922] border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl"
+        className={`w-full ${
+          hasVideo ? (theaterMode ? 'max-w-5xl' : 'max-w-4xl') : 'max-w-2xl'
+        } max-h-[92vh] overflow-y-auto bg-white dark:bg-[#131922] border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl transition-all duration-200`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="sticky top-0 z-10 flex items-center justify-between gap-4 px-6 py-4 border-b border-neutral-200 dark:border-neutral-800 bg-white/95 dark:bg-[#131922]/95 backdrop-blur-sm">
@@ -148,10 +131,12 @@ export function ArticleModal({
             </span>
             <span aria-hidden="true">·</span>
             <span>{article.competitionTag}</span>
-            {article.videoUrl && (
+            {hasVideo && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="font-semibold text-blue-700 dark:text-blue-400">{t.videoBadge}</span>
+                <span className="font-semibold text-blue-700 dark:text-blue-400">
+                  {t.videoBadge} · HD
+                </span>
               </>
             )}
             <span aria-hidden="true">·</span>
@@ -167,35 +152,16 @@ export function ArticleModal({
           </button>
         </div>
 
-        <div className="aspect-video w-full bg-neutral-950 overflow-hidden">
-          {youtubeEmbed ? (
-            <iframe
-              src={youtubeEmbed}
-              title={displayTitle}
-              className="w-full h-full border-0"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              allowFullScreen
-            />
-          ) : article.videoUrl && !videoFailed ? (
-            <video
-              key={article.videoUrl}
-              src={article.videoUrl}
-              poster={article.imageUrl || article.fallbackImage}
-              controls
-              playsInline
-              preload="metadata"
-              onError={() => setVideoFailed(true)}
-              className="w-full h-full object-contain bg-black"
-            />
-          ) : (
-            <ArticleImage
-              src={article.imageUrl}
-              fallbackSrc={article.fallbackImage}
-              alt={displayTitle}
-              className="w-full h-full object-cover"
-            />
-          )}
-        </div>
+        <VideoPlayer
+          videoUrl={article.videoUrl}
+          articleLink={article.link}
+          imageUrl={article.imageUrl}
+          fallbackImage={article.fallbackImage}
+          title={displayTitle}
+          language={language}
+          theaterMode={theaterMode}
+          onToggleTheaterMode={() => setTheaterMode((v) => !v)}
+        />
 
         <div className="p-6 sm:p-8 space-y-6">
           <div className="space-y-3">
@@ -304,7 +270,7 @@ export function ArticleModal({
                 {copied ? t.linkCopied : t.copyLink}
               </button>
 
-              {typeof navigator !== 'undefined' && 'share' in navigator && (
+              {browserFeatures.hasWebShare() && (
                 <button
                   type="button"
                   onClick={() => void handleNativeShare()}
